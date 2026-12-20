@@ -1,0 +1,52 @@
+# MC Cube Workflow
+
+独立开发的非官方工具。NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+面向 MC 模组作者的本地 Codex 插件，版本 0.2.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
+
+原创部分 Copyright (c) 2026 yumeDusk，采用 [MIT 许可证](LICENSE)。第三方文件保留各自版权、许可及来源。
+
+- [设计确认](skills/mc-character-plan/SKILL.md)：提交三视稿、记录用户对具体版本的确认、关联拆图，重验快照。
+- [测量与校形](skills/mc-cube-guide/SKILL.md)：量单视图截面与色板、比较投影，在新目录中生成旋转方块试条，按需用 Blender 检查。
+- [模型体检](skills/mc-cube-audit/SKILL.md)：只读检查静态逐面 UV Bedrock 方块、声明的完整棱、内嵌 PNG 与限定范围修改。可直接检查已有工程。
+- [原生编辑器与动画验收](skills/mc-native-review/SKILL.md)：在独立的 Windows Blockbench 实例中另存重开、输出四视图、读回 Bedrock 导出，检查指定动作、循环首尾与运动共边。
+
+[第三方许可与致谢](THIRD_PARTY_NOTICES.md) · [上游版本及摘要](third_party.json)
+
+## 运行边界
+
+脚本以 Python 3.11 或以上为目标。审批记录、几何与冻结范围检查只用标准库。生成试条与检查贴图需 Pillow；测量还需 NumPy 和 opencv-python-headless（已有可用 cv2 时不必重复装）。几何校形检查使用另装的 Blender 自带的 Python。原生查看与导出用另装的 Blockbench。工具不负责安装、下载权重、登录、上传或发布。
+
+示例：在包根运行，替换大写路径参数。已有文件体检不需要出图或审批。
+
+```text
+python -IB skills/mc-cube-audit/scripts/geometry.py MODEL.bbmodel --seams SEAMS.json
+python -IB skills/mc-cube-audit/scripts/atlas.py MODEL.bbmodel
+```
+
+不提供接头时可省略 --seams 及其参数，仅返回结构状态。内嵌 PNG 全透明面默认失败。技能说明给出了如何核对例外、编辑器重开和受限的局部比较。不要直接执行项目素材附带的代码。使用者须确认自己有权处理输入和分发输出；本工具不验证第三方素材权属。
+
+## 从仓库复现原生验收
+
+根目录是 [插件清单](plugin.json) 所在目录。可在支持该清单的宿主中加载整个目录，或直接按各技能的文档运行脚本。原生验收本身只需 Node.js 22+ 和单独安装的 Windows Blockbench 桌面版。实测环境：Node.js 24、Blockbench 5.2.4。生成下列原创铰链样例另需 Python 和 Pillow。PowerShell 示例，先将环境变量指向实际可执行文件：
+
+```powershell
+$env:BLOCKBENCH_EXE = 'C:\path\to\Blockbench.exe'
+python -IB checks/sample.py out/example
+node skills/mc-native-review/scripts/review.mjs out/example/model.bbmodel --seams out/example/seams.json --blockbench "$env:BLOCKBENCH_EXE" --out out/result --animations --expect animation.fold.lift
+```
+
+查看 out/result/report.json、四视图、片段首帧、最大位移帧与末帧。样例的 3 个 Cube、2 条接缝应在 1 秒循环中保持连接，0.4 秒达到峰值。源文件不变，再跑时换一个新目录。生成样例时可传 `--mode broken`、`--mode still` 或 `--mode static` 做反例。只拿到发布包时，直接用自己的文件代替样例，省略样例生成步骤。
+
+原生验收限定 [BBModel 5.0](https://blockbench.net/wiki/docs/bbmodel/) 的子集。打开的是经过字段筛选的副本；不支持通用模型、外部贴图、脚本或表达式。请阅读技能中的适用范围。报告只覆盖声明项目及实际采样时刻，不是 Minecraft 运行证明。
+
+## 开发与打包
+
+完整测试需要 Python 依赖、Node.js 和上述环境变量；不设置该变量时跳过桌面集成项。源码仓库保留测试与审核清单，分发包仅含插件、说明和许可。命令均在仓库根目录运行。
+
+```text
+python -IB -m unittest discover -s checks
+python -IB checks/preview.py --out mc-cube-workflow-0.2.0.zip
+```
+
+打包前按 checks/reviewed.json 检查 SHA-256、许可、致谢与上游快照。变更后逐项复核再更新对应摘要；请勿在 skills 和 LICENSES 内放入测试输出或缓存。打包器不覆盖已有文件，也不执行上传。需要独立复核上游时，在仓库之外准备 third_party.json 所列提交的三个 Git 裸库，分别命名 forge.git、blender.git、art.git，运行 `python -IB checks/upstream.py --refs DIRECTORY`。

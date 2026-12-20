@@ -1,0 +1,5 @@
+* text=auto eol=lf
+LICENSES/** -text
+skills/mc-cube-guide/scripts/blender_qa/** -text
+skills/mc-cube-guide/scripts/forge_sections.py -text
+skills/mc-cube-guide/references/anime-proportion.md -text

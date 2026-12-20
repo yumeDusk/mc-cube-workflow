@@ -1,0 +1,60 @@
+[
+  {
+    "upstream": "https://github.com/quasar2333/forge3d",
+    "revision": "6f407be4fc87287c21b1034d2d0f4a794daab45e",
+    "license": "MIT",
+    "notice": "Copyright (c) 2026 quasar2333",
+    "license_file": "LICENSES/forge-MIT.txt",
+    "license_sha256": "37afc581b7f0f363957c19bf7f9b85a53b048fb9ed52d563fd9ee3771565d5ed",
+    "files": [
+      {
+        "source": "forge3d/scripts/forge3d/refs.py",
+        "source_sha256": "8daf9fd6fa4ee4bfc358e6a056f5675ca8e3da341e3a4bd20555803df5ace777",
+        "path": "skills/mc-cube-guide/scripts/forge_sections.py",
+        "sha256": "9f069619b8b4b06a4f3010fa975b25b2a8fcf03195a168e47af90c9dfaa0847e",
+        "modification": "Only _runs, row_runs, palette_of; imports restricted to cv2 and numpy."
+      }
+    ]
+  },
+  {
+    "upstream": "https://github.com/EL4CTEO/blender-skills",
+    "revision": "164b01d081a3a45920402b527c0dddb4b02a3b14",
+    "license": "MIT",
+    "notice": "Copyright (c) 2026 EL4CTEO",
+    "license_file": "LICENSES/blender-MIT.txt",
+    "license_sha256": "d81d0037e3a29a01ccfefaae420d5ba73e905cabf3995700e9075c7205c06cc5",
+    "files": [
+      {
+        "source": "skills/blender-asset-qa/scripts/qa_check.py",
+        "source_sha256": "fa5302032db176530b5e685a896f6fabecd1b3af409dc6fa2ee32baa6b1b8614",
+        "path": "skills/mc-cube-guide/scripts/blender_qa/qa_check.py",
+        "sha256": "fa5302032db176530b5e685a896f6fabecd1b3af409dc6fa2ee32baa6b1b8614",
+        "modification": "None"
+      },
+      {
+        "source": "skills/blender-asset-qa/scripts/_bpyx.py",
+        "source_sha256": "9f7934d3cc15d8da31c0a737290fab3e18fa0b64f11f3aba2c4c68a629f281bc",
+        "path": "skills/mc-cube-guide/scripts/blender_qa/_bpyx.py",
+        "sha256": "9f7934d3cc15d8da31c0a737290fab3e18fa0b64f11f3aba2c4c68a629f281bc",
+        "modification": "None"
+      }
+    ]
+  },
+  {
+    "upstream": "https://github.com/arjun988/blender-skills",
+    "revision": "7b6c2b12b00c9774d4e504f785db32ce9761f250",
+    "license": "MIT",
+    "notice": "Copyright (c) 2026 blender-skills contributors",
+    "license_file": "LICENSES/art-MIT.txt",
+    "license_sha256": "693a17a74eacc8ad849d248356fba7fab357b0bef5c94f783029033ab2d950d7",
+    "files": [
+      {
+        "source": ".claude/skills/anime-style/references/anime-proportion.md",
+        "source_sha256": "da1491ff6ab873a6b3caf0d61be916d667fc50c5a8cb6f45259c1cf13d13aee1",
+        "path": "skills/mc-cube-guide/references/anime-proportion.md",
+        "sha256": "da1491ff6ab873a6b3caf0d61be916d667fc50c5a8cb6f45259c1cf13d13aee1",
+        "modification": "None"
+      }
+    ]
+  }
+]

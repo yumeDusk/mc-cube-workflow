@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mc-cube-workflow",
+  "version": "0.2.0",
+  "author": {"name": "yumeDusk"},
+  "license": "MIT",
+  "description": "Local character sheet review, rotated cuboid studies, geometry and texture checks, native Blockbench round trips and animation QA.",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true
+    }
+  }
+}
