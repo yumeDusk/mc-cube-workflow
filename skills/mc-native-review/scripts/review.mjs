@@ -84,10 +84,11 @@ async function main() {
         expect: {...string, multiple: true, default: []}, dynamics: {type: 'boolean'},
         subject: {...string, multiple: true, default: []}, 'max-growth': string,
         preview: {type: 'boolean'}, python: string, ffmpeg: string, follow: string,
-        locate: {type: 'boolean'}, trim: string, limit: string
+        locate: {type: 'boolean'}, trim: string, limit: string,
+        'relative-to': string, probe: {...string, multiple: true, default: []}
     }});
     if (positionals.length !== 1 || !args.blockbench || !args.out) {
-        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20] [--dynamics [--locate [--trim UUID --limit N]]] [--subject BONE] [--max-growth N] [--preview --python EXE [--follow BONE] [--ffmpeg EXE]]');
+        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20] [--dynamics [--locate [--trim UUID --limit N]]] [--subject BONE] [--max-growth N] [--relative-to BONE --probe UUID] [--preview --python EXE [--follow BONE] [--ffmpeg EXE]]');
     }
     if (args.locate && !args.dynamics) throw new Error('Use --dynamics with --locate');
     if (args.trim === undefined && args.limit !== undefined) throw new Error('Use --trim with --limit');
@@ -158,6 +159,13 @@ async function review(path, args, prior = null, parent = null) {
     if (args.trim !== undefined) validateTrim(model, edges, args);
     const clips = model.animations.map(a => ({...a, times: schedule(a, fps), boundary: dynamics ? boundary(a) : null}));
     const workload = clips.reduce((n, a) => n + a.times.length, 0);
+    const probes = args.probe.length ? {anchor: args['relative-to'], ids: args.probe} : null;
+    if (probes || args['relative-to'] !== undefined) {
+        if (!probes || !clips.length || probes.ids.length > 96 || workload * probes.ids.length > 250000 ||
+            new Set(probes.ids).size !== probes.ids.length ||
+            !probes.ids.every(id => model.elements.some(c => c.uuid === id))) throw new Error('Invalid motion probes');
+        subtree(model, probes.anchor);
+    }
     if (args.preview) {
         let total = 0;
         for (const clip of clips) {
@@ -248,9 +256,14 @@ async function review(path, args, prior = null, parent = null) {
             verifyGap('rest', report.rest);
             for (const [key, view] of Object.entries(views)) await png(key + '.png', view, report.rest);
             for (const [index, clip] of clips.entries()) {
-                const {scan, ...pose} = await run(sample, clip.uuid, clip.times, edges,
-                    dynamics ? {subjects, step: clip.boundary?.step} : null);
+                const {scan, tracks, ...pose} = await run(sample, clip.uuid, clip.times, edges,
+                    dynamics ? {subjects, step: clip.boundary?.step} : null, null, probes);
                 const prefix = 'clip-' + (index + 1);
+                if (tracks) {
+                    const file = prefix + '-tracks.json';
+                    await save(file, tracks);
+                    pose.probes = {...probes, file};
+                }
                 if (scan) {
                     const {pairs, summary} = collisions(model, baseline, scan, maxGrowth);
                     const file = prefix + '-contacts.json';

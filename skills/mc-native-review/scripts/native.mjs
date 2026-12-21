@@ -30,7 +30,7 @@ export function exportBedrock() {
         animation: Animation.all.length ? Animator.buildFile(Animation.all) : null};
 }
 
-export function sample(clip, times, contacts, dynamics = null, follow = null) {
+export function sample(clip, times, contacts, dynamics = null, follow = null, probes = null) {
     if (clip) {
         if (!Modes.animate) Modes.options.animate.select();
         const active = Animation.all.find(a => a.uuid === clip);
@@ -192,9 +192,19 @@ export function sample(clip, times, contacts, dynamics = null, follow = null) {
         return rows;
     }
     const frames = [];
+    const relative = probes ? Group.all.find(g => g.name === probes.anchor).mesh : null;
+    const tracks = probes ? Object.fromEntries(probes.ids.map(id => [id, []])) : null;
     let worst = null;
     for (const t of times) {
         pose(t);
+        if (relative) {
+            const inverse = relative.matrixWorld.clone().invert();
+            for (const id of probes.ids) {
+                const v = points.get(id);
+                const center = v[0].clone().lerp(v[7], 0.5).applyMatrix4(inverse);
+                tracks[id].push(center.toArray());
+            }
+        }
         let motion = 0;
         for (const p of parts) {
             bounds.union(p.box.setFromPoints(p.posed));
@@ -227,7 +237,7 @@ export function sample(clip, times, contacts, dynamics = null, follow = null) {
         anchor = {name: follow.name, inverse: mesh.matrixWorld.clone().invert().toArray(),
             center: box.getCenter(new THREE.Vector3()).toArray(), span: box.min.distanceTo(box.max)};
     }
-    return {frames, worst, anchor, velocity: dynamics?.step ? velocity(dynamics.step) : null,
+    return {frames, worst, anchor, tracks, velocity: dynamics?.step ? velocity(dynamics.step) : null,
         scan: dynamics ? {epsilon, candidates, pairs: [...overlaps.values()]} : null,
         center: bounds.getCenter(new THREE.Vector3()).toArray(),
         span: bounds.min.distanceTo(bounds.max)};
