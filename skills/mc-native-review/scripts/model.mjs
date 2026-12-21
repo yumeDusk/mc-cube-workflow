@@ -181,7 +181,8 @@ export function contacts(seams, model, hash) {
         const pair = [a + edge_a.toSorted().join(''), b + edge_b.toSorted().join('')].sort().join(':');
         check(!pairs.has(pair), 'Duplicate seam pair');
         pairs.add(pair);
-        const result = {id: label(id), a, b, edge_a, edge_b};
+        check(typeof id === 'string' && id.length <= 256, 'Invalid seam label');
+        const result = {id: id.split('/').map(label).join('/'), a, b, edge_a, edge_b};
         if (Object.hasOwn(item, 'expected_edge')) {
             check(item.expected_edge.length === 2, 'Invalid target edge');
             result.expected = item.expected_edge.map(v => vector(v));

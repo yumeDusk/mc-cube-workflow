@@ -1,8 +1,8 @@
 from uuid import uuid5, UUID
 
 import numpy as np
-from scipy.optimize import minimize
-from scipy.sparse import coo_matrix, block_diag, vstack
+from scipy.optimize import minimize, linprog
+from scipy.sparse import coo_matrix, block_diag, vstack, hstack, eye
 from scipy.spatial.transform import Rotation
 
 
@@ -115,7 +115,7 @@ class Rig:
 
         walk(model["outliner"])
         require(found == set(branches) and 1 <= len(self.roots) <= 96, "Unknown branches or root count")
-        require(2 <= len(centers) <= 1400, "Invalid constraint island size")
+        require(2 <= len(centers) <= 2048, "Invalid constraint island size")
         self.base = np.array(angles)
         self.pivot, self.hinge, self.axis = map(np.array, (pivots, hinges, axes))
         self.center, self.box, self.half = map(np.array, (centers, boxes, extents))
@@ -176,6 +176,21 @@ def project(matrix, bound, penalty):
     return trans @ sol.x
 
 
+def bounded_step(jac, bound):
+    m, n = jac.shape
+    unit = eye(n)
+    rows = vstack([hstack([-jac, coo_matrix((m,n)), -np.ones((m,1))]),
+                   hstack([unit, -unit, coo_matrix((n,1))]),
+                   hstack([-unit, -unit, coo_matrix((n,1))])], format="csr")
+    rhs = np.r_[-bound, np.zeros(2*n)]
+    weights = np.r_[np.zeros(n), np.full(n, 1e-5), 1.]
+    result = linprog(weights, rows, rhs, bounds=[(-1,1)]*n+[(0,None)]*(n+1),
+                     options={"time_limit": 10, "primal_feasibility_tolerance":1e-9,
+                              "dual_feasibility_tolerance":1e-10})
+    require(result.success, "Joint pose step failed")
+    return result.x[:n]
+
+
 def swing_constraints(rig, params, basis, scale):
     ids = np.repeat(rig.tips, len(basis))
     def trace(data, center=True):
@@ -190,6 +205,17 @@ def swing_constraints(rig, params, basis, scale):
         changes.append(diff / 2e-4)
     ref2 = (reference**2).sum(axis=(1,2))
     require(np.all(ref2 > 1e-10), "Stationary tip or invalid motion reference")
+    if basis.shape[1] > 5:
+        slopes = np.einsum("krtc,tf->rtckf", changes, basis[:-1])
+        slopes -= slopes.mean(axis=1,keepdims=True)
+        blocks = [coo_matrix(block.reshape(-1,7*len(basis[0]))) for block in slopes]
+        matrix = block_diag(blocks,format="csr")
+        limit = np.sqrt(ref2[:,None,None]/len(basis[:-1]))*.09
+        projection = np.einsum("rtckf,rtc->rkf",slopes,reference)/ref2[:,None,None]
+        projected = block_diag([coo_matrix(row.reshape(1,-1)) for row in projection])
+        delta = (reference*error).sum(axis=(1,2))/ref2
+        return vstack([matrix,-matrix,projected,-projected]), np.r_[
+            (-limit-error).ravel(),(error-limit).ravel(),-.012-delta,delta-.012]
     err = np.sqrt((error**2).sum(axis=(1,2))/ref2)
     test = np.stack([reference, -reference, -error/np.maximum(err[:,None,None], 1e-6)], axis=1)
     test /= ref2[:,None,None,None]
@@ -200,50 +226,96 @@ def swing_constraints(rig, params, basis, scale):
     return block_diag(blocks, format="csr"), limit.ravel()
 
 
+def joint_basis(rigs):
+    if len(rigs) == 1:
+        return [harmonic(rigs[0].times)]
+    blocks = []
+    for j, rig in enumerate(rigs):
+        local = harmonic(rig.times)
+        block = np.zeros((len(local), 1+4*len(rigs)))
+        block[:, 0] = 1
+        block[:, 1+4*j:5+4*j] = (local[:,1:]-local[0,1:])*.65
+        blocks.append(block)
+    return blocks
+
+
 def solve(rig, log, fps=120, peak_budget=.01):
+    return joint_solve([rig], log, fps, peak_budget)[0]
+
+
+def joint_solve(rigs, log, fps=120, peak_budget=.01):
+    require(1 <= len(rigs) <= 8, "Expected 1-8 loops")
+    rig = rigs[0]
+    require(all((r.roots,r.flex,r.ids) == (rig.roots,rig.flex,rig.ids)
+            for r in rigs), "Clips require matching roots and hinge axes")
     a, b, rest = rig.pairs()
     moving = rest >= -1e-5
-    basis = harmonic(rig.times)
+    blocks = joint_basis(rigs)
+    basis = np.vstack(blocks)
+    base = np.concatenate([r.base for r in rigs], axis=1)
+    ends = np.cumsum([0]+[len(block) for block in blocks])
+    spans = [slice(x,y) for x,y in zip(ends,ends[1:])]
     scale = np.array([.8, .8, .8, .038, .038, .038, 2.0])
     shape = (len(rig.roots), 7, len(basis[0]))
+    require(len(rigs) == 1 or len(rig.roots)*len(basis)*shape[2] <= 100000,
+            "Joint motion budget exceeded")
     coeff = np.zeros(shape)
-    indices = np.arange(len(rig.owner))
     require(len(a)*len(basis) <= 500000, "Too many nearby constraints")
 
     def values():
-        return rig.base + np.einsum("ijk,tk->itj", coeff, basis)*scale
+        return base + np.einsum("ijk,tk->itj", coeff, basis)*scale
 
     def sample(params, select):
         i, j = a[select], b[select]
+        indices, inverse = np.unique(np.r_[i,j], return_inverse=True)
+        i, j = np.split(inverse,2)
         frames = []
         for p in params.transpose(1,0,2):
-            boxes = rig.pose(indices, p[rig.owner])
+            boxes = rig.pose(indices, p[rig.owner[indices]])
             frames.append(gap(tuple(v[i] for v in boxes), tuple(v[j] for v in boxes)))
         return np.array(frames)
 
     select = np.arange(len(a))
     original = sample(values(), select)
-    targets = np.where(moving, np.clip(rest*.35, 0.00001, .0006), original.min(axis=0)-peak_budget*.5)
+    margin = .92 if len(rigs)>1 else .5
+    targets = np.array([np.where(moving, np.clip(rest*.35, 0.00001, .0006),
+                                 original[span].min(axis=0)-peak_budget*margin) for span in spans])
+    clip_index = np.repeat(np.arange(len(rigs)), np.diff(ends))
     blend = np.eye(len(basis))
     for step in range(18):
         keys_now = values()
         if step == 5:
-            times = np.unique(np.r_[rig.times,np.arange(0,rig.times[-1],1/fps)])
-            blend = np.array([np.interp(times,rig.times,x) for x in np.eye(len(basis))]).T
-            closest = sample(keys_now, select).min(axis=0)
-            select = np.flatnonzero(closest < np.where(moving, .008, targets+.003))
+            grids = [np.unique(np.r_[r.times,np.arange(0,r.times[-1],1/fps)]) for r in rigs]
+            current = sample(keys_now, select)
+            closest = np.array([current[s].min(axis=0) for s in spans])
+            near = targets+.025 if len(rigs)>1 else np.where(moving, .008, targets+.003)
+            select = np.flatnonzero((closest < near).any(axis=0))
             if not len(select):
                 break
-            require(len(select)*len(times) < 800000, "Subframe budget exceeded")
+            clip_index = np.repeat(np.arange(len(rigs)), [len(g) for g in grids])
+            require(len(select)*len(clip_index) < 800000 and len(clip_index)*len(basis) < 5000000,
+                    "Subframe budget exceeded")
+            blend = block_diag([coo_matrix(np.array([np.interp(g,r.times,x)
+                                for x in np.eye(len(r.times))]).T) for r,g in zip(rigs,grids)]).toarray()
         params = blend @ keys_now
         signed = original if step == 0 else sample(params, select)
-        loss = targets[select] - signed
+        loss = targets[clip_index[:,None],select] - signed
         count = int(((signed.min(axis=0) < -1e-5) & moving[select]).sum())
         log.append(dict(step=step, phase="keys" if step < 5 else "nearby_samples",
                         pairs=count, residual=float(loss.max())))
         if step >= 5 and count == 0 and loss.max() < .00005:
             break
-        t, pair = np.where(loss > (-.001 if step<5 else 0))
+        if len(rigs) > 1:
+            peaks = []
+            for j in range(len(rigs)):
+                for rows in np.array_split(np.flatnonzero(clip_index == j),len(rigs[j].times)):
+                    peaks.append(rows[np.argmax(loss[rows],axis=0)])
+            t = np.concatenate(peaks)
+            pair = np.tile(np.arange(len(select)),len(peaks))
+            active = loss[t,pair] > (-.004 if step < 3 else -.0015)
+            t, pair = t[active],pair[active]
+        else:
+            t, pair = np.where(loss > (-.001 if step<5 else 0))
         if step < 5 and not len(t):
             continue
         require(len(t) and len(t) <= 16000, "Constraint count out of range")
@@ -252,6 +324,7 @@ def solve(rig, log, fps=120, peak_budget=.01):
         p, q = params[left,t], params[right,t]
         x, y = rig.pose(i,p), rig.pose(j,q)
         rows, cols, data = [], [], []
+        evaluated = (blend @ basis)[t]
         for ids, owner, v, box in [(i,left,p,y), (j,right,q,x)]:
             for k in range(7):
                 d = np.eye(7)[k]*scale[k]*1e-4
@@ -259,12 +332,20 @@ def solve(rig, log, fps=120, peak_budget=.01):
                 live = np.where((owner >= 0) & (np.abs(slope) > 1e-10))[0]
                 rows.append(np.repeat(live, shape[2]))
                 cols.append(((owner[live,None]*7+k)*shape[2]+np.arange(shape[2])).ravel())
-                data.append((slope[live,None]*(blend @ basis)[t[live]]).ravel())
+                data.append((slope[live,None]*evaluated[live]).ravel())
         jac = coo_matrix((np.concatenate(data), (np.concatenate(rows), np.concatenate(cols))),
                          shape=(len(t), coeff.size)).tocsr()
-        swing, limits = swing_constraints(rig, keys_now, basis, scale)
-        jac = vstack([jac, swing*.1],format="csr")
-        bound = np.r_[loss[t,pair], limits*.1]
+        constraints = [swing_constraints(r, keys_now[:,span], block, scale)
+                       for r,span,block in zip(rigs,spans,blocks)]
+        swing = vstack([s for s,_ in constraints])
+        limits = np.concatenate([v for _,v in constraints])
+        weight = 1. if len(rigs)>1 else .1
+        jac = vstack([jac, swing*weight],format="csr")
+        bound = np.r_[loss[t,pair], limits*weight]
+        if len(rigs) > 1:
+            delta = bounded_step(jac, bound)
+            coeff += delta.reshape(shape)*.75
+            continue
         if step < 4:
             bound += jac @ coeff.ravel()
         solution = project(jac, bound, 1e-6 if step < 4 else 1e-8)
@@ -273,9 +354,13 @@ def solve(rig, log, fps=120, peak_budget=.01):
         else:
             coeff += solution.reshape(shape)
     result = values().round(6)
-    result[:,-1] = result[:,0]
-    result[:,-2] = 2*result[:,0]-result[:,1]
-    return result
+    results = []
+    for span in spans:
+        part = result[:,span]
+        part[:,-1] = part[:,0]
+        part[:,-2] = 2*part[:,0]-part[:,1]
+        results.append(part)
+    return results
 
 
 def motion(names, a, b):
@@ -298,8 +383,8 @@ def check_motion(scores, max_tip):
         require(max_tip is None or score["deviation"] <= max_tip, "Tip deviation exceeded: "+name)
 
 
-def bake(model, rig, result):
-    tracks = model["animations"][0]["animators"]
+def bake(model, rig, result, index=0):
+    tracks = model["animations"][index]["animators"]
     for i, uid in enumerate(rig.roots):
         def update(bone, values):
             frames = sorted(tracks[bone]["keyframes"], key=lambda k: k["time"])
@@ -315,7 +400,9 @@ def bake(model, rig, result):
             update(hinge, rot)
         position = result[i,:,3:6]
         if np.max(np.abs(position)) > 1e-10:
+            namespace = UUID(model["animations"][index]["uuid"]) if len(model["animations"]) > 1 else UUID(uid)
             for time, point in zip(rig.times, position):
-                tracks[uid]["keyframes"].append(dict(uuid=str(uuid5(UUID(uid),"offset:"+str(time))),
+                token = (uid if len(model["animations"]) > 1 else "")+"offset:"+str(time)
+                tracks[uid]["keyframes"].append(dict(uuid=str(uuid5(namespace,token)),
                     channel="position",time=float(time),interpolation="linear",
                     data_points=[{a: format(v, ".6f") for a,v in zip("xyz",point)}]))

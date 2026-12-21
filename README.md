@@ -2,7 +2,7 @@
 
 独立开发的非官方工具。NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-面向 MC 模组作者的本地 Codex 插件，版本 0.5.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
+面向 MC 模组作者的本地 Codex 插件，版本 0.6.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
 
 原创部分 Copyright (c) 2026 yumeDusk，采用 [MIT 许可证](LICENSE)。第三方文件保留各自版权、许可及来源。
 
@@ -65,13 +65,25 @@ python -IB skills/mc-native-review/scripts/coordinate.py MODEL.bbmodel --seams S
 
 去掉 `--preview` 可免用 Pillow。姿态修复不改静态几何，先复测所选部件对全场景，再复测全模型。看 coordination.json 的 ok、candidate、motion、full_overlap 和 full_report；预览对照 comparison.gif 上排为原版，下排为候选。新增穿模清零不代表原有叠层消失。任何一步失败都不要使用中间产物替换原件。
 
+## 多动作与跨角色回归
+
+同一工程的 1 至 8 段循环可直接使用上面的命令。多动作模式共享各活动根的起始校正量，各段分别保留节奏，逐段验收摆幅、轨迹、共边与接触。可追加 `--chain ChainRoot` 检查直链骨骼之间的持续叠接；这不等于验证共边。查看 coordination.json 的 clips 和每段独立的对照图。所有动作必须通过。
+
+对两个或更多不同角色分别完成联动修复后，传入各自的 v0.6.0 结果目录。命令核对摘要并从原生采样记录重新计算指标，不会修改模型或启动编辑器。
+
+```text
+python -IB skills/mc-native-review/scripts/regression.py RESULT_A RESULT_B --out NEW_SUMMARY.json
+```
+
+该命令拒绝相同输入摘要或相同局部方块布局。它不能识别角色身份，请选择结构确实不同的工程。不要把测试用角色、动作或输出目录加入分发包。
+
 ## 开发与打包
 
 完整测试需要 Python 依赖、Node.js 和上述环境变量；不设置该变量时跳过桌面集成项。源码仓库保留测试与审核清单，分发包仅含插件、说明和许可。命令均在仓库根目录运行。
 
 ```text
 python -IB -m unittest discover -s checks
-python -IB checks/preview.py --out mc-cube-workflow-0.5.0.zip
+python -IB checks/preview.py --out mc-cube-workflow-0.6.0.zip
 ```
 
 打包前按 checks/reviewed.json 检查 SHA-256、许可、致谢与上游快照。变更后逐项复核再更新对应摘要；请勿在 skills 和 LICENSES 内放入测试输出或缓存。打包器不覆盖已有文件，也不执行上传。需要独立复核上游时，在仓库之外准备 third_party.json 所列提交的三个 Git 裸库，分别命名 forge.git、blender.git、art.git，运行 `python -IB checks/upstream.py --refs DIRECTORY`。

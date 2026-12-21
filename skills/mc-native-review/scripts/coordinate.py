@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
-from pose import Rig, bake, check_motion, motion, np, require, solve
+from pose import Rig, bake, check_motion, joint_solve, motion, np, require
 
 
 def read(path):
@@ -26,10 +26,10 @@ def save(path, data):
         json.dump(data, stream, indent=2, allow_nan=False)
 
 
-def probe_data(folder, rig):
+def probe_data(folder, rig, index):
     report = read(folder / "report.json")
-    clip, = report["animations"]
-    name = "clip-1-tracks.json"
+    clip = report["animations"][index]
+    name = f"clip-{index+1}-tracks.json"
     require(digest(folder / name) == report["files"][name]["sha256"], "Changed probe evidence")
     points = read(folder / name)
     samples = np.array([points[rig.ids[k]] for k in rig.tips]).transpose(1,0,2)
@@ -38,7 +38,7 @@ def probe_data(folder, rig):
     return times, samples
 
 
-def comparison(out, folder, preview):
+def comparison(out, folder, preview, index):
     from PIL import Image, ImageDraw
     from preview import frame
     frames, scores = [], []
@@ -48,7 +48,7 @@ def comparison(out, folder, preview):
         panel = Image.new("RGB", (width, 640))
         masks = []
         for j, root in enumerate((out/"before", folder)):
-            prefix = root/"clip-1/frame"
+            prefix = root/f"clip-{index+1}/frame"
             rendered = frame(prefix, i, columns).resize((width, 320), Image.Resampling.LANCZOS)
             panel.paste(rendered, (0,320*j))
             with Image.open(f"{prefix}-{i}-0.png") as source:
@@ -60,11 +60,12 @@ def comparison(out, folder, preview):
         draw.line((0,319,width,319), fill="#7b8490")
         frames.append(panel.quantize(256))
     ticks = [round(t*100) for t in preview["times"] + [preview["duration"]]]
-    with (out/"comparison.gif").open("xb") as f:
+    name = "comparison.gif" if not index else f"comparison-{index+1}.gif"
+    with (out/name).open("xb") as f:
         frames[0].save(f, format="GIF", save_all=True, append_images=frames[1:], loop=0,
                        duration=[10*(b-a) for a,b in zip(ticks,ticks[1:])], optimize=False)
     return dict(min_front_iou=min(scores), mean_front_iou=float(np.mean(scores)),
-                sha256=digest(out/"comparison.gif"))
+                file=name, sha256=digest(out/name))
 
 
 def existing(before, after):
@@ -75,6 +76,46 @@ def existing(before, after):
         require(key in peaks and not p["new"], "Unresolved contact or new rest overlap")
         increases.append(p["peak"] - peaks[key])
     return dict(pairs=len(after), deeper=sum(x > 1e-5 for x in increases), max_increase=max([0]+increases))
+
+
+def chain_links(model, roots):
+    groups = {g["uuid"]:g["name"] for g in model["groups"]}
+    children, owners = {}, {}
+    def walk(nodes, parent):
+        for node in nodes:
+            if isinstance(node,str):
+                owners[node] = parent
+            else:
+                name = groups[node["uuid"]]
+                children.setdefault(parent,[]).append(name)
+                walk(node["children"],name)
+    walk(model["outliner"],None)
+    links = []
+    for name in roots:
+        require(name in children, "Unknown or empty chain: "+name)
+        while name in children:
+            require(len(children[name]) == 1, "Branched chain: "+name)
+            child, = children[name]
+            require((name,child) not in links, "Repeated chain")
+            links.append((name,child))
+            name = child
+    return owners, links
+
+
+def chain_contacts(chain, before, after, frames):
+    owners, links = chain
+    def persistent(rows):
+        return {(p["a"],p["b"]) for p in rows if p["rest"] > 0 and p["samples"] == frames}
+    common = persistent(before) & persistent(after)
+    pairs = {}
+    for a,b in sorted(common):
+        pairs.setdefault(frozenset((owners[a],owners[b])),(a,b))
+    result = []
+    for parent,child in links:
+        pair = pairs.get(frozenset((parent,child)))
+        require(pair, "No persistent chain contact: "+parent+" / "+child)
+        result.append(dict(parent=parent,child=child,pair=pair))
+    return result
 
 
 def run(args, record):
@@ -93,9 +134,12 @@ def run(args, record):
     seams_hash = digest(args.seams)
     model = read(args.model)
     manifest = read(args.seams)
-    rig = Rig(model, args.anchor, args.branch)
+    clips = model["animations"]
+    require(1 <= len(clips) <= 8, "Expected 1-8 loops")
+    rigs = [Rig(dict(model, animations=[clip]), args.anchor, args.branch) for clip in clips]
+    rig = rigs[0]
     probes = {name: rig.ids[k] for name,k in zip(rig.names,rig.tips)}
-    record.update(model_sha256=source, seams_sha256=seams_hash, anchor=args.anchor,
+    record.update(model_sha256=source, seams_sha256=seams_hash, anchor=args.anchor, chains=args.chain,
                   limits=dict(shift=args.max_shift,angle=args.max_angle,peak=args.peak_budget,tip=args.max_tip),
                   branches=args.branch, tips=probes, fps=args.fps, iterations=[])
 
@@ -117,9 +161,13 @@ def run(args, record):
             folder = folder/"after"
         require(status in (0,1), "Native review could not run")
         report = read(folder/"report.json")
+        require([a["name"] for a in report["animations"]] == [a["name"] for a in clips],
+                "Missing or reordered animation")
         if folder == out/"before":
+            expected = [a["name"]+": new penetrations: "+str(a["collisions"]["new_pairs"])
+                        for a in report["animations"] if a["collisions"]["new_pairs"]]
             require(status == 1 and report["roundtrip"] and report["bedrock_readback"] and
-                    len(report["errors"]) == 1 and ": new penetrations: " in report["errors"][0],
+                    expected and report["errors"] == expected,
                     "Expected only dynamic penetrations at baseline")
         else:
             require(status == 0 and report["ok"], "Native validation failed: "+str(folder))
@@ -127,18 +175,36 @@ def run(args, record):
 
     before = review(args.model,args.seams,out/"before",[],True)
     require(before["model_sha256"] == source and before["seams_sha256"] == seams_hash, "Stale input")
-    pairs = read(out/"before/clip-1-contacts.json")
+    chain = chain_links(model,args.chain)
+    def contacts(folder, index):
+        name = f"clip-{index+1}-contacts.json"
+        require(digest(folder/name) == read(folder/"report.json")["files"][name]["sha256"],
+                "Changed contact evidence")
+        return read(folder/name)
+
     affected = {uid for uid,owner in zip(rig.ids,rig.owner) if owner >= 0}
-    selected = [p for p in pairs if p["new"] and (p["a"] in affected or p["b"] in affected)]
-    require(selected, "No new penetrations on selected parts")
-    record.update(selected_before=len(selected), total_before=sum(p["new"] for p in pairs))
-    params = solve(rig,record["iterations"],args.fps,args.peak_budget)
-    change = np.abs(params-rig.base)
+    details = []
+    record["clips"] = details
+    for i, clip in enumerate(clips):
+        pairs = contacts(out/"before",i)
+        added = [p for p in pairs if p["new"]]
+        selected = [p for p in added if p["a"] in affected or p["b"] in affected]
+        details.append(dict(name=clip["name"],selected_before=len(selected),total_before=len(added)))
+    record.update(selected_before=sum(d["selected_before"] for d in details),
+                  total_before=sum(d["total_before"] for d in details))
+    require(record["selected_before"], "No new penetrations on selected parts")
+    results = joint_solve(rigs,record["iterations"],args.fps,args.peak_budget)
+    changes = [p-r.base for p,r in zip(results,rigs)]
+    spread = float(np.ptp([v[:,0] for v in changes],axis=0).max())
+    record["start_correction_spread"] = spread
+    require(spread <= 1.1e-6, "Unmatched initial corrections")
+    change = np.abs(np.concatenate(changes,axis=1))
     shift = np.linalg.norm(change[:,:,3:6],axis=2).max()
     angle = change[:,:,[0,1,2,6]].max()
     record.update(max_shift=float(shift),max_angle=float(angle))
     require(shift <= args.max_shift and angle <= args.max_angle, "Pose budget exceeded")
-    bake(model,rig,params)
+    for i,(r,params) in enumerate(zip(rigs,results)):
+        bake(model,r,params,i)
     path = out/"pose.bbmodel"
     seams = out/"pose-seams.json"
     save(path,model)
@@ -147,15 +213,16 @@ def run(args, record):
     scope = [arg for name in args.branch for arg in ("--subject",name)]
     local = review(path,seams,out/"parts",scope)
     require(local["model_sha256"] == manifest["model_sha256"], "Changed pose candidate")
-    record["selected_after"] = local["animations"][0]["collisions"]["new_pairs"]
-    record["part_overlap"] = existing(pairs, read(out/"parts/clip-1-contacts.json"))
-    require(record["part_overlap"]["max_increase"] <= args.peak_budget+1e-5, "Existing overlap budget exceeded")
-    times, old = probe_data(out/"before",rig)
-    actual, new = probe_data(out/"parts",rig)
-    require(times == actual, "Different sample grids")
-    scores = motion(rig.names,old[:-1],new[:-1])
-    record["motion"] = scores
-    check_motion(scores, args.max_tip)
+    for i,detail in enumerate(details):
+        detail["selected_after"] = local["animations"][i]["collisions"]["new_pairs"]
+        detail["part_overlap"] = existing(contacts(out/"before",i),contacts(out/"parts",i))
+        require(detail["part_overlap"]["max_increase"] <= args.peak_budget+1e-5, "Existing overlap budget exceeded")
+        times, old = probe_data(out/"before",rig,i)
+        actual, new = probe_data(out/"parts",rig,i)
+        require(times == actual, "Different sample grids")
+        detail["motion"] = motion(rig.names,old[:-1],new[:-1])
+        check_motion(detail["motion"], args.max_tip)
+    record["selected_after"] = sum(d["selected_after"] for d in details)
     extra = []
     if args.trim:
         require(args.trim not in rig.ids, "Additional trim must be outside anchor")
@@ -163,15 +230,21 @@ def run(args, record):
     full = review(path,seams,out/"full",extra,True)
     final = out/"full/candidate.bbmodel" if args.trim else path
     folder = out/"full/after" if args.trim else out/"full"
-    final_times, points = probe_data(folder,rig)
-    require(times == final_times and np.allclose(points,new,atol=1e-7,rtol=0), "Final motion changed")
     require(digest(final) == full["model_sha256"] and not full["dynamics"]["subjects"], "Invalid full review")
     final_seams = out/"full/seams.json" if args.trim else seams
     manifest["model_sha256"] = full["model_sha256"]
     require(digest(final_seams) == full["seams_sha256"] and read(final_seams) == manifest,
             "Changed seam constraints")
-    record["full_overlap"] = existing(pairs, read(folder/"clip-1-contacts.json"))
-    require(record["full_overlap"]["max_increase"] <= args.peak_budget+1e-5, "Full overlap budget exceeded")
+    for i,detail in enumerate(details):
+        times, new = probe_data(out/"parts",rig,i)
+        final_times, points = probe_data(folder,rig,i)
+        require(times == final_times and np.allclose(points,new,atol=1e-7,rtol=0), "Final motion changed")
+        detail["total_after"] = full["animations"][i]["collisions"]["new_pairs"]
+        original, final_pairs = contacts(out/"before",i), contacts(folder,i)
+        detail["full_overlap"] = existing(original,final_pairs)
+        if args.chain:
+            detail["chain_links"] = chain_contacts(chain,original,final_pairs,len(times))
+        require(detail["full_overlap"]["max_increase"] <= args.peak_budget+1e-5, "Full overlap budget exceeded")
     current = read(final)
     baseline = read(args.model)
     for k in baseline:
@@ -185,11 +258,16 @@ def run(args, record):
     require(current["animations"] == model["animations"], "Unexpected animation edits")
     record["locked_cubes"] = len(current["elements"]) - int(bool(args.trim))
     if args.preview:
-        record["comparison"] = comparison(out,folder,full["animations"][0]["preview"])
+        for i,detail in enumerate(details):
+            detail["comparison"] = comparison(out,folder,full["animations"][i]["preview"],i)
+    if len(details) == 1:
+        record.update(details[0])
     require(digest(args.model) == source and digest(args.seams) == seams_hash, "Source changed")
     record.update(ok=True, candidate=final.relative_to(out).as_posix(), candidate_sha256=digest(final),
+                  baseline_report_sha256=digest(out/"before/report.json"),
+                  full_report_sha256=digest(folder/"report.json"),
                   full_report=(folder/"report.json").relative_to(out).as_posix(),
-                  total_after=full["animations"][0]["collisions"]["new_pairs"])
+                  total_after=sum(d["total_after"] for d in details))
 
 
 def main():
@@ -199,6 +277,7 @@ def main():
         parser.add_argument("--"+option, type=Path, required=True)
     parser.add_argument("--anchor",required=True)
     parser.add_argument("--branch",action="append",required=True)
+    parser.add_argument("--chain",action="append",default=[])
     parser.add_argument("--fps",type=int,default=120)
     parser.add_argument("--max-shift",type=float,required=True)
     parser.add_argument("--max-angle",type=float,required=True)
