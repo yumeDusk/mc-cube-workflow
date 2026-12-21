@@ -1,0 +1,41 @@
+name: 测试反馈与建议
+description: 分享成功的环境组合、模型适配情况或改进建议
+title: "[反馈] "
+body:
+  - type: markdown
+    attributes:
+      value: "欢迎提交成功的测试结果。请不要上传私人模型、密钥、完整配置或含个人信息的日志。"
+  - type: input
+    id: environment
+    attributes:
+      label: 测试版本和环境
+      placeholder: "v0.7.0 Beta 1 / 系统 / Codex / Python / 可选 Node.js 与 Blockbench"
+    validations:
+      required: true
+  - type: dropdown
+    id: static-check
+    attributes:
+      label: A 共边正反例
+      options:
+        - 符合预期
+        - 不符合预期
+        - 未测试
+    validations:
+      required: true
+  - type: dropdown
+    id: blend-check
+    attributes:
+      label: B 双向过渡
+      options:
+        - 符合预期
+        - 不符合预期
+        - 未测试
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: 使用体验与建议
+      description: 用了哪些技能、完成了什么任务？最希望改进哪一步？自己的模型可只描述格式、Cube 数和动作类型。
+    validations:
+      required: true

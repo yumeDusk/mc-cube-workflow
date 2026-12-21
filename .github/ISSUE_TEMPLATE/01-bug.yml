@@ -1,0 +1,50 @@
+name: 问题报告
+description: 安装失败、技能无法识别、误报漏报或输出异常
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: "这里是公开 Issue。请先去掉用户名、本机绝对路径、令牌和未授权素材。可以只提供折条样例的结果。"
+  - type: dropdown
+    id: stage
+    attributes:
+      label: 首次出现问题的步骤
+      options:
+        - 安装或发现技能
+        - 设计确认
+        - 测量或试条生成
+        - 模型结构、共边或贴图
+        - Blockbench 启动、另存或导出
+        - 动态检查与预览
+        - 辅助修复与回归
+        - 动作切换与混合
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 运行环境
+      description: 请注明测试包名称、系统、Codex CLI 和 Python 版本。涉及原生验收时补充 Node.js、Blockbench 等版本。
+      placeholder: "v0.7.0 Beta 1 / Windows / Codex CLI ... / Python ..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 最短复现步骤
+      description: 从哪个目录开始、使用哪个样例或模型格式、发送的提示词或命令、能否稳定复现？
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 预期和实际结果
+      description: 可附退出码、错误摘要、异常接缝、动作名或时间点。gap 样例检出 fold_2 断边是预期结果。
+    validations:
+      required: true
+  - type: textarea
+    id: baseline
+    attributes:
+      label: 样例对照（可选）
+      description: START.md 中 A 和 B 各自通过、失败还是未测？直接执行脚本和通过 Codex 调用的结果是否一致？
