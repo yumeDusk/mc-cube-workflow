@@ -1,8 +1,10 @@
 import {createHash} from 'node:crypto';
-import {mkdir, readFile, stat, writeFile} from 'node:fs/promises';
-import {join, resolve} from 'node:path';
-import {parseArgs} from 'node:util';
+import {execFile} from 'node:child_process';
+import {mkdir, readFile, realpath, stat, writeFile} from 'node:fs/promises';
+import {basename, join, resolve} from 'node:path';
+import {parseArgs, promisify} from 'node:util';
 import {withEditor} from './editor.mjs';
+import {boundary, collisions, subtree} from './dynamics.mjs';
 import {project, compare, contacts, schedule} from './model.mjs';
 import {openProject, saveProject, closeProject, exportBedrock, sample, capture} from './native.mjs';
 
@@ -78,19 +80,52 @@ async function main() {
     const string = {type: 'string'};
     const {values: args, positionals} = parseArgs({allowPositionals: true, options: {
         blockbench: string, out: string, seams: string, fps: string, animations: {type: 'boolean'},
-        expect: {...string, multiple: true, default: []}
+        expect: {...string, multiple: true, default: []}, dynamics: {type: 'boolean'},
+        subject: {...string, multiple: true, default: []}, 'max-growth': string,
+        preview: {type: 'boolean'}, python: string, ffmpeg: string, follow: string
     }});
     if (positionals.length !== 1 || !args.blockbench || !args.out) {
-        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20]');
+        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20] [--dynamics] [--subject BONE] [--max-growth N] [--preview --python EXE [--follow BONE] [--ffmpeg EXE]]');
     }
     const fps = Number(args.fps ?? 20);
-    if (!Number.isInteger(fps) || fps < 1 || fps > 60) throw new Error('Use 1 to 60 FPS');
+    if (!Number.isInteger(fps) || fps < 1 || fps > 120) throw new Error('Use 1 to 120 FPS');
     const source = await input(positionals[0]);
     const model = project(source.value);
+    const maxGrowth = args['max-growth'] === undefined ? null : Number(args['max-growth']);
+    if (maxGrowth !== null && (!args['max-growth'].trim() || !Number.isFinite(maxGrowth) || maxGrowth < 0)) {
+        throw new Error('Expected nonnegative --max-growth');
+    }
+    if (!args.dynamics && (args.subject.length || maxGrowth !== null)) throw new Error('Use --dynamics');
+    if (new Set(args.subject).size !== args.subject.length) throw new Error('Duplicate subject');
+    const subjects = [...new Set(args.subject.flatMap(name => subtree(model, name)))];
+    const dynamics = args.dynamics ? {subjects} : null;
+    if (!args.preview && [args.follow, args.python, args.ffmpeg].some(v => v !== undefined)) {
+        throw new Error('Use --preview');
+    }
+    const follow = args.follow === undefined ? null : {name: args.follow, cubes: subtree(model, args.follow)};
+    async function trusted(path, name) {
+        if (!path || basename(path).toLowerCase() !== name) throw new Error('Specify a trusted ' + name);
+        return realpath(path);
+    }
+    const python = args.preview ? await trusted(args.python, 'python.exe') : null;
+    const ffmpeg = args.ffmpeg !== undefined ? await trusted(args.ffmpeg, 'ffmpeg.exe') : null;
     const manifest = args.seams ? await input(args.seams) : null;
     const edges = manifest ? contacts(manifest.value, model, source.hash) : null;
-    const clips = model.animations.map(a => ({...a, times: schedule(a, fps)}));
+    const clips = model.animations.map(a => ({...a, times: schedule(a, fps), boundary: dynamics ? boundary(a) : null}));
     const workload = clips.reduce((n, a) => n + a.times.length, 0);
+    if (args.preview) {
+        let total = 0;
+        for (const clip of clips) {
+            if (clip.length < 0.08) throw new Error('Preview needs at least 80 ms');
+            const loop = clip.loop === 'loop';
+            const intervals = Math.round(clip.length * 25);
+            const count = intervals + (loop ? 0 : 1);
+            total += count;
+            if (total > 300) throw new Error('Preview exceeds 300 frames; split clips');
+            clip.preview = {count, duration: count * clip.length / intervals,
+                times: Array.from({length: count}, (_, i) => i * clip.length / intervals)};
+        }
+    }
     if (workload > 8000 || workload * model.elements.length > 4000000) {
         throw new Error('Review budget exceeded; split clips or lower FPS');
     }
@@ -100,6 +135,7 @@ async function main() {
     const report = {ok: false, model_sha256: source.hash, seams_sha256: manifest?.hash ?? null,
         cubes: model.elements.length, bones: model.groups.length, seams: edges?.seams.length ?? null,
         seam_tolerance: edges?.tolerance ?? null, roundtrip: false, bedrock_readback: false, views,
+        dynamics: dynamics ? {subjects: args.subject, subject_cubes: subjects.length || model.elements.length} : null,
         animations: clips.length ? [] : null, fps, tolerance, files: {}, errors};
     async function save(name, data) {
         const file = join(out, name);
@@ -116,15 +152,38 @@ async function main() {
         }
     }
     try {
-        if (args.animations && !clips.length) errors.push('No animations');
+        if ((args.animations || dynamics || args.preview) && !clips.length) errors.push('No animations');
         for (const name of args.expect) {
             if (!clips.some(a => a.name === name)) errors.push('Missing clip: ' + name);
         }
         await withEditor(args.blockbench, async run => {
-            async function png(name, direction, pose, time = null) {
-                const shot = await run(capture, direction, pose.center, pose.span, time);
+            async function png(name, direction, pose, time = null, anchor = null) {
+                const shot = await run(capture, direction, pose.center, pose.span, time, anchor);
                 await save(name, Buffer.from(shot.png, 'base64'));
                 report.files[name].pixels = shot.pixels;
+            }
+            async function preview(prefix, clip, pose, anchor) {
+                const {times, count, duration} = clip.preview;
+                const directions = [[0, 0.08, -1], [-0.95, 0.04, 0.62]];
+                if (anchor) directions.push([-0.78, 0.06, 0.83]);
+                await mkdir(join(out, prefix));
+                for (const [i, time] of times.entries()) {
+                    for (const [j, direction] of directions.entries()) {
+                        const locked = j === 2 ? anchor : null;
+                        await png(prefix + '/frame-' + i + '-' + j + '.png', direction, locked ?? pose, time, locked);
+                    }
+                }
+                const command = ['-IB', join(import.meta.dirname, 'preview.py'), join(out, prefix, 'frame'),
+                    String(count), String(directions.length), String(duration)];
+                if (clip.loop === 'loop') command.push('--loop');
+                if (ffmpeg) command.push('--ffmpeg', ffmpeg);
+                const {stdout} = await promisify(execFile)(python, command, {windowsHide: true, timeout: 120000});
+                const files = [prefix + '/frame.gif'];
+                if (ffmpeg) files.push(prefix + '/frame.mp4');
+                for (const file of files) report.files[file] = {sha256: sha(await readFile(join(out, file)))};
+                const gifFrames = Number(stdout.trim());
+                if (!Number.isInteger(gifFrames) || gifFrames < 1 || gifFrames > count) throw new Error('GIF readback failed');
+                return {...clip.preview, directions, follow: anchor?.name ?? null, gif_frames: gifFrames, files};
             }
             report.blockbench = await run(openProject, model);
             const stored = await save('review.bbmodel', await run(saveProject));
@@ -138,11 +197,28 @@ async function main() {
             const anim = animation ? await save('model.animation.json', animation) : null;
             verifyExports(model, geo, anim);
             report.bedrock_readback = true;
-            report.rest = await run(sample, null, [0], edges);
+            const {scan: baseline, ...rest} = await run(sample, null, [0], edges, dynamics, follow);
+            report.rest = rest;
             verifyGap('rest', report.rest);
             for (const [key, view] of Object.entries(views)) await png(key + '.png', view, report.rest);
             for (const [index, clip] of clips.entries()) {
-                const pose = await run(sample, clip.uuid, clip.times, edges);
+                const {scan, ...pose} = await run(sample, clip.uuid, clip.times, edges,
+                    dynamics ? {subjects, step: clip.boundary?.step} : null);
+                const prefix = 'clip-' + (index + 1);
+                if (scan) {
+                    const {pairs, summary} = collisions(model, baseline, scan, maxGrowth);
+                    const file = prefix + '-contacts.json';
+                    await save(file, pairs);
+                    pose.collisions = {file, ...summary};
+                    if (summary.new_pairs) errors.push(clip.name + ': new penetrations: ' + summary.new_pairs);
+                    if (maxGrowth !== null && summary.max_existing_growth > maxGrowth + summary.epsilon) {
+                        errors.push(clip.name + ': overlap growth exceeds limit');
+                    }
+                    if (clip.boundary) {
+                        pose.boundary = clip.boundary;
+                        if (!clip.boundary.ok || !pose.velocity.ok) errors.push(clip.name + ': loop velocity discontinuity');
+                    }
+                }
                 const peak = pose.frames.reduce((p, f) => f.motion > p.motion ? f : p);
                 const end = pose.frames.at(-1).motion;
                 const loopError = clip.loop === 'loop' ? end : null;
@@ -153,10 +229,11 @@ async function main() {
                 if (loopError !== null && loopError > tolerance) errors.push(clip.name + ': loop does not close');
                 verifyGap(clip.name, pose);
                 for (const [label, time] of [['start', 0], ['peak', peak.time], ['end', clip.length]]) {
-                    const file = 'clip-' + (index + 1) + '-' + label + '.png';
+                    const file = prefix + '-' + label + '.png';
                     pictures[file] = time;
                     await png(file, views.angle, pose, time);
                 }
+                if (clip.preview) report.animations.at(-1).preview = await preview(prefix, clip, pose, rest.anchor);
             }
             await run(closeProject);
         });

@@ -30,7 +30,7 @@ export function exportBedrock() {
         animation: Animation.all.length ? Animator.buildFile(Animation.all) : null};
 }
 
-export function sample(clip, times, contacts) {
+export function sample(clip, times, contacts, dynamics = null, follow = null) {
     if (clip) {
         if (!Modes.animate) Modes.options.animate.select();
         const active = Animation.all.find(a => a.uuid === clip);
@@ -44,16 +44,14 @@ export function sample(clip, times, contacts) {
         const {min, max} = mesh.geometry.boundingBox;
         const local = Array.from({length: 8}, (_, i) =>
             new THREE.Vector3(i & 1 ? max.x : min.x, i & 2 ? max.y : min.y, i & 4 ? max.z : min.z));
-        return {id: c.uuid, mesh, local, posed: local.map(p => p.clone())};
+        return {id: c.uuid, mesh, local, posed: local.map(p => p.clone()), box: new THREE.Box3()};
     });
     const points = new Map(parts.map(p => [p.id, p.posed]));
     const bounds = new THREE.Box3();
     function endpointError(a, b, c, d) {
         return Math.min(Math.max(a.distanceTo(c), b.distanceTo(d)), Math.max(a.distanceTo(d), b.distanceTo(c)));
     }
-    const frames = [];
-    let worst = null;
-    for (const t of times) {
+    function pose(t) {
         if (clip) {
             Timeline.setTime(t);
             Animator.preview();
@@ -62,16 +60,112 @@ export function sample(clip, times, contacts) {
             }
         }
         Project.model_3d.updateWorldMatrix(true, true);
-        let motion = 0;
         for (const p of parts) {
             for (let i = 0; i < 8; i++) {
                 const v = p.posed[i].copy(p.local[i]).applyMatrix4(p.mesh.matrixWorld);
                 if (!Number.isFinite(v.x + v.y + v.z)) throw new Error('Invalid vertex: ' + p.id);
-                bounds.expandByPoint(v);
-                if (p.start) motion = Math.max(motion, v.distanceTo(p.start[i]));
             }
-            if (!p.start) p.start = p.posed.map(v => v.clone());
         }
+    }
+    function velocity(h) {
+        const end = times.at(-1);
+        function snapshot(t) {
+            pose(t);
+            return parts.map(p => p.posed.map(v => v.clone()));
+        }
+        const last = parts.map(p => p.posed.map(v => v.clone()));
+        const [a, b, c, d] = [h, 2*h, end-h, end-2*h].map(snapshot);
+        let worst = null, max_speed = 0, max_jump = 0, first_order_jump = 0;
+        for (const [i, part] of parts.entries()) {
+            for (let j = 0; j < 8; j++) {
+                const after = a[i][j].sub(part.start[j]).divideScalar(h);
+                const before = c[i][j].sub(last[i][j]).divideScalar(-h);
+                first_order_jump = Math.max(first_order_jump, after.distanceTo(before));
+                after.multiplyScalar(2).addScaledVector(b[i][j].sub(part.start[j]), -0.5/h);
+                before.multiplyScalar(2).addScaledVector(d[i][j].sub(last[i][j]), 0.5/h);
+                const speed = Math.max(after.length(), before.length());
+                const jump = after.distanceTo(before);
+                const tolerance = 0.001 + speed * 0.001;
+                if (!Number.isFinite(jump + speed)) throw new Error('Invalid velocity');
+                max_speed = Math.max(max_speed, speed);
+                max_jump = Math.max(max_jump, jump);
+                if (!worst || jump / tolerance > worst.ratio) {
+                    worst = {cube: part.id, corner: j, before: before.toArray(), after: after.toArray(),
+                        jump, tolerance, ratio: jump / tolerance};
+                }
+            }
+        }
+        return {step: h, max_speed, first_order_jump, max_jump, worst, ok: worst.ratio <= 1};
+    }
+    const selected = new Set(dynamics?.subjects);
+    const epsilon = 0.00001;
+    const overlaps = new Map();
+    let candidates = 0, comparisons = 0;
+    function axes(p) {
+        const v = p.posed;
+        p.half = [1, 2, 4].map(i => v[i].clone().sub(v[0]).multiplyScalar(0.5));
+        p.center = v[0].clone().lerp(v[7], 0.5);
+        p.dirs = p.half.map(e => e.clone().normalize());
+        p.normals = p.dirs.map((e, i) => e.clone().cross(p.dirs[(i+1)%3]).normalize());
+        if (!(Math.abs(p.normals[0].dot(p.dirs[2])) > 1e-10)) throw new Error('Degenerate pose: ' + p.id);
+    }
+    const cross = new THREE.Vector3(), delta = new THREE.Vector3();
+    function depth(a, b) {
+        delta.subVectors(a.center, b.center);
+        let minimum = Infinity;
+        function test(axis) {
+            let overlap = -Math.abs(delta.dot(axis));
+            for (let i = 0; i < 3; i++) {
+                overlap += Math.abs(a.half[i].dot(axis)) + Math.abs(b.half[i].dot(axis));
+            }
+            minimum = Math.min(minimum, overlap);
+            return minimum > epsilon;
+        }
+        for (let i = 0; i < 3; i++) if (!test(a.normals[i]) || !test(b.normals[i])) return 0;
+        for (const x of a.dirs) for (const y of b.dirs) {
+            cross.crossVectors(x, y);
+            if (cross.lengthSq() > 1e-20 && !test(cross.normalize())) return 0;
+        }
+        if (!Number.isFinite(minimum)) throw new Error('Invalid penetration depth');
+        return minimum;
+    }
+    function scan(time) {
+        const sorted = parts.toSorted((a, b) => a.box.min.x - b.box.min.x);
+        for (const p of parts) axes(p);
+        for (const [i, a] of sorted.entries()) {
+            for (let j = i+1; j < sorted.length; j++) {
+                const b = sorted[j];
+                if (b.box.min.x >= a.box.max.x) break;
+                if (++comparisons > 100000000) throw new Error('Collision sweep budget exceeded');
+                if (!a.box.intersectsBox(b.box)) continue;
+                if (selected.size && !selected.has(a.id) && !selected.has(b.id)) continue;
+                if (++candidates > 5000000) throw new Error('Collision candidate budget exceeded');
+                const value = depth(a, b);
+                if (!value) continue;
+                const [left, right] = a.id < b.id ? [a.id, b.id] : [b.id, a.id];
+                const key = left + ':' + right;
+                let row = overlaps.get(key);
+                if (!row) {
+                    if (overlaps.size >= 50000) throw new Error('Too many overlapping pairs');
+                    row = {a: left, b: right, first: time, time, peak: value, samples: 0};
+                    overlaps.set(key, row);
+                }
+                row.samples++;
+                if (value > row.peak) Object.assign(row, {time, peak: value});
+            }
+        }
+    }
+    const frames = [];
+    let worst = null;
+    for (const t of times) {
+        pose(t);
+        let motion = 0;
+        for (const p of parts) {
+            bounds.union(p.box.setFromPoints(p.posed));
+            if (!p.start) p.start = p.posed.map(v => v.clone());
+            for (let i = 0; i < 8; i++) motion = Math.max(motion, p.posed[i].distanceTo(p.start[i]));
+        }
+        if (dynamics) scan(t);
         let gap = 0;
         for (const s of contacts?.seams ?? []) {
             const a = points.get(s.a), b = points.get(s.b);
@@ -89,21 +183,41 @@ export function sample(clip, times, contacts) {
         }
         frames.push({time: t, motion, gap: contacts ? gap : null});
     }
-    return {frames, worst, center: bounds.getCenter(new THREE.Vector3()).toArray(),
+    let anchor = null;
+    if (follow) {
+        const box = new THREE.Box3();
+        for (const id of follow.cubes) for (const v of points.get(id)) box.expandByPoint(v);
+        const mesh = Group.all.find(g => g.name === follow.name).mesh;
+        anchor = {name: follow.name, inverse: mesh.matrixWorld.clone().invert().toArray(),
+            center: box.getCenter(new THREE.Vector3()).toArray(), span: box.min.distanceTo(box.max)};
+    }
+    return {frames, worst, anchor, velocity: dynamics?.step ? velocity(dynamics.step) : null,
+        scan: dynamics ? {epsilon, candidates, pairs: [...overlaps.values()]} : null,
+        center: bounds.getCenter(new THREE.Vector3()).toArray(),
         span: bounds.min.distanceTo(bounds.max)};
 }
 
-export function capture(direction, center, span, time) {
+export function capture(direction, center, span, time, anchor = null) {
     if (time !== null) {
         Timeline.setTime(time);
         Animator.preview();
+        if (Math.abs(Animation.selected.time - time) > 1e-7) throw new Error('Preview time mismatch');
     }
     const renderer = Preview.selected.renderer;
     const oldSize = renderer.getSize(new THREE.Vector2());
     const radius = span * 0.55;
     const camera = new THREE.OrthographicCamera(-radius, radius, radius, -radius, 0.01, span * 6 + 1);
     const focus = new THREE.Vector3(...center);
-    camera.position.set(...direction).normalize().multiplyScalar(span * 2 + 0.1).add(focus);
+    const offset = new THREE.Vector3(...direction).normalize();
+    if (anchor) {
+        Project.model_3d.updateWorldMatrix(true, true);
+        const mesh = Group.all.find(g => g.name === anchor.name).mesh;
+        const delta = mesh.matrixWorld.clone().multiply(new THREE.Matrix4().fromArray(anchor.inverse));
+        focus.applyMatrix4(delta);
+        offset.transformDirection(delta);
+        camera.up.transformDirection(delta);
+    }
+    camera.position.copy(offset).multiplyScalar(span * 2 + 0.1).add(focus);
     camera.lookAt(focus);
     const size = 512;
     let image;
@@ -119,7 +233,7 @@ export function capture(direction, center, span, time) {
             const pixels = ctx.getImageData(0, 0, size, size).data;
             let count = 0;
             for (let i = 3; i < pixels.length; i += 4) if (pixels[i]) count++;
-            if (!count || count === size * size) throw new Error('Empty or opaque preview');
+            if (!count || (!anchor && count === size * size)) throw new Error('Empty or opaque preview');
             image = {png: canvas.toDataURL().split(',')[1], pixels: count};
         });
         return image;

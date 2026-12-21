@@ -3,9 +3,13 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from uuid import uuid4
+
+from PIL import Image, ImageChops
 
 from sample import model
 
@@ -47,6 +51,18 @@ class Review(unittest.TestCase):
 
 
 class InputTests(Review):
+    def test_dynamic_options(self):
+        data, seams = model("smooth")
+        for args, reason in [
+            (["--fps", "121"], "120 FPS"),
+            (["--subject", "Strip"], "Use --dynamics"),
+            (["--dynamics", "--subject", "missing"], "empty bone"),
+            (["--dynamics", "--max-growth", "NaN"], "nonnegative"),
+            (["--preview", "--follow", "missing"], "empty bone"),
+            (["--preview"], "python.exe"),
+        ]:
+            self.assertIn(reason, self.run_cli(data, seams, *args, code=2))
+
     def test_preflight(self):
         data, seams = model("loop")
         mutations = [
@@ -79,6 +95,80 @@ class InputTests(Review):
 
 @unittest.skipUnless(EDITOR, "Set BLOCKBENCH_EXE for isolated desktop integration")
 class EditorTests(Review):
+    def test_closed_but_reversing(self):
+        data, seams = model("loop")
+        result = self.run_cli(data, seams, "--dynamics", code=1)
+        clip = result["animations"][0]
+        self.assertEqual(clip["loop_error"], 0)
+        self.assertEqual(clip["collisions"]["new_pairs"], 0)
+        self.assertGreater(clip["velocity"]["max_jump"], 10)
+        self.assertAlmostEqual(clip["boundary"]["slopes"]["rotation"]["jump"], 55/.4 + 55/.6)
+        self.assertIn("loop velocity discontinuity", result["errors"][0])
+
+    def test_smooth_loop_and_preview(self):
+        result = self.run_cli(*model("smooth"), "--dynamics", "--subject", "Hinge", "--fps", "120",
+                              "--preview", "--python", sys.executable, "--follow", "Strip")
+        self.assertEqual(result["dynamics"]["subject_cubes"], 2)
+        clip = result["animations"][0]
+        self.assertTrue(clip["velocity"]["ok"])
+        self.assertTrue(clip["boundary"]["ok"])
+        self.assertEqual(len(clip["frames"]), 121)
+        self.assertEqual(clip["collisions"]["new_pairs"], 0)
+        self.assertGreater(clip["collisions"]["candidates"], 0)
+        preview = clip["preview"]
+        self.assertEqual(preview["follow"], "Strip")
+        self.assertEqual(preview["times"][-1], .96)
+        with Image.open(self.root / "new" / preview["files"][0]) as gif:
+            self.assertEqual(gif.info["loop"], 0)
+            self.assertEqual(gif.size, (960, 320))
+            start = gif.convert("RGB")
+            gif.seek(gif.n_frames // 2)
+            diff = ImageChops.difference(start, gif.convert("RGB"))
+            for i in range(3):
+                self.assertTrue(diff.crop((320*i, 0, 320*(i+1), 320)).getbbox())
+
+    def gate(self, y):
+        data, seams = model("loop")
+        gate = {"name": "Slider", "uuid": str(uuid4()), "origin": [0, 0, 0]}
+        block = copy.deepcopy(data["elements"][0])
+        block.update({"name": "Block", "uuid": str(uuid4()), "from": [1, y, 0], "to": [2, y+1, 1]})
+        data["groups"].append(gate)
+        data["elements"].append(block)
+        data["outliner"].append({"uuid": gate["uuid"], "children": [block["uuid"]]})
+        clip = data["animations"][0]
+        track = next(iter(clip["animators"].values()))
+        track["name"] = gate["name"]
+        clip["animators"] = {gate["uuid"]: track}
+        clip["loop"] = "once"
+        for key, distance in zip(track["keyframes"], (0, 8, 0)):
+            key.update(channel="position", data_points=[{"x": 0, "y": distance, "z": 0}])
+        return data, seams
+
+    def test_crossing_between_keys(self):
+        result = self.run_cli(*self.gate(-4), "--subject", "Slider", "--dynamics", "--preview",
+                              "--python", sys.executable, code=1)
+        clip = result["animations"][0]
+        self.assertIsNone(clip["velocity"])
+        self.assertIsNone(clip["loop_error"])
+        self.assertEqual(clip["preview"]["times"][-1], 1)
+        with Image.open(self.root / "new/clip-1/frame.gif") as gif:
+            self.assertNotIn("loop", gif.info)
+            self.assertEqual(gif.width, 640)
+        self.assertEqual(clip["collisions"]["rest_pairs"], 0)
+        self.assertEqual(clip["collisions"]["new_pairs"], 1)
+        pair, = json.loads((self.root / "new/clip-1-contacts.json").read_bytes())
+        self.assertAlmostEqual(pair["first"], .1)
+        self.assertAlmostEqual(pair["peak"], 1)
+        self.assertIn("new penetrations", result["errors"][0])
+
+    def test_layer_growth(self):
+        result = self.run_cli(*self.gate(-2.8), "--dynamics", "--max-growth", "0.1", code=1)
+        scan = result["animations"][0]["collisions"]
+        self.assertEqual(scan["rest_pairs"], 1)
+        self.assertEqual(scan["new_pairs"], 0)
+        self.assertAlmostEqual(scan["max_existing_growth"], .8, places=5)
+        self.assertIn("growth exceeds", result["errors"][0])
+
     def test_loop_and_once(self):
         data, seams = model("loop")
         other = model("broken")[0]["animations"][0]

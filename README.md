@@ -2,14 +2,14 @@
 
 独立开发的非官方工具。NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-面向 MC 模组作者的本地 Codex 插件，版本 0.2.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
+面向 MC 模组作者的本地 Codex 插件，版本 0.3.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
 
 原创部分 Copyright (c) 2026 yumeDusk，采用 [MIT 许可证](LICENSE)。第三方文件保留各自版权、许可及来源。
 
 - [设计确认](skills/mc-character-plan/SKILL.md)：提交三视稿、记录用户对具体版本的确认、关联拆图，重验快照。
 - [测量与校形](skills/mc-cube-guide/SKILL.md)：量单视图截面与色板、比较投影，在新目录中生成旋转方块试条，按需用 Blender 检查。
 - [模型体检](skills/mc-cube-audit/SKILL.md)：只读检查静态逐面 UV Bedrock 方块、声明的完整棱、内嵌 PNG 与限定范围修改。可直接检查已有工程。
-- [原生编辑器与动画验收](skills/mc-native-review/SKILL.md)：在独立的 Windows Blockbench 实例中另存重开、输出四视图、读回 Bedrock 导出，检查指定动作、循环首尾与运动共边。
+- [原生编辑器与动画验收](skills/mc-native-review/SKILL.md)：独立启动 Windows Blockbench，另存重开、读回 Bedrock 导出、检查运动共边、动态穿模与循环速度，输出四视图和多视角动画。
 
 [第三方许可与致谢](THIRD_PARTY_NOTICES.md) · [上游版本及摘要](third_party.json)
 
@@ -32,11 +32,14 @@ python -IB skills/mc-cube-audit/scripts/atlas.py MODEL.bbmodel
 
 ```powershell
 $env:BLOCKBENCH_EXE = 'C:\path\to\Blockbench.exe'
-python -IB checks/sample.py out/example
-node skills/mc-native-review/scripts/review.mjs out/example/model.bbmodel --seams out/example/seams.json --blockbench "$env:BLOCKBENCH_EXE" --out out/result --animations --expect animation.fold.lift
+python -IB checks/sample.py out/example --mode smooth
+node skills/mc-native-review/scripts/review.mjs out/example/model.bbmodel --seams out/example/seams.json --blockbench "$env:BLOCKBENCH_EXE" --out out/result --animations --expect animation.fold.lift --dynamics --fps 120 --preview --python (python -c "import sys; print(sys.executable)") --follow Strip
 ```
 
-查看 out/result/report.json、四视图、片段首帧、最大位移帧与末帧。样例的 3 个 Cube、2 条接缝应在 1 秒循环中保持连接，0.4 秒达到峰值。源文件不变，再跑时换一个新目录。生成样例时可传 `--mode broken`、`--mode still` 或 `--mode static` 做反例。只拿到发布包时，直接用自己的文件代替样例，省略样例生成步骤。
+查看 out/result/report.json、clip-1-contacts.json 和 clip-1/frame.gif。样例的 3 个 Cube、2 条接缝应在 1 秒循环中保持连接，0.4 秒达到峰值。源文件不变，再跑时换一个新目录。生成样例时改用 `--mode loop` 可复现首尾重合却突然反向的失败；另有 broken、still、static 反例。只拿到发布包时，直接用自己的文件代替样例，省略样例生成步骤。
+
+- `--dynamics` 比较静止姿态和每个采样姿态，新增穿透会失败。原有叠层单独列出，可用 `--max-growth 0.01` 等项目约定限制加深量。默认全模型；`--subject Hinge` 限定该骨骼及后代对全场景，允许重复指定不同骨骼。循环还会检查局部线性轨道斜率、世界角点速度矢量。
+- `--preview --python PATH/python.exe` 需要 Pillow，生成同步正面、斜后方 GIF。可加 `--follow BONE` 跟拍局部，或加 `--ffmpeg PATH/ffmpeg.exe` 用本机 libx264 另存 MP4。去掉预览相关参数即可仅用 Node.js 和 Blockbench 验收。旧命令不会自动启用这两类新检查或预览。
 
 原生验收限定 [BBModel 5.0](https://blockbench.net/wiki/docs/bbmodel/) 的子集。打开的是经过字段筛选的副本；不支持通用模型、外部贴图、脚本或表达式。请阅读技能中的适用范围。报告只覆盖声明项目及实际采样时刻，不是 Minecraft 运行证明。
 
@@ -46,7 +49,7 @@ node skills/mc-native-review/scripts/review.mjs out/example/model.bbmodel --seam
 
 ```text
 python -IB -m unittest discover -s checks
-python -IB checks/preview.py --out mc-cube-workflow-0.2.0.zip
+python -IB checks/preview.py --out mc-cube-workflow-0.3.0.zip
 ```
 
 打包前按 checks/reviewed.json 检查 SHA-256、许可、致谢与上游快照。变更后逐项复核再更新对应摘要；请勿在 skills 和 LICENSES 内放入测试输出或缓存。打包器不覆盖已有文件，也不执行上传。需要独立复核上游时，在仓库之外准备 third_party.json 所列提交的三个 Git 裸库，分别命名 forge.git、blender.git、art.git，运行 `python -IB checks/upstream.py --refs DIRECTORY`。

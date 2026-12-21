@@ -20,6 +20,8 @@ def model(mode):
     ]}]
     if mode != "static":
         points = [(0, 0), (0.4, 0 if mode == "still" else 55), (1, 25 if mode == "broken" else 0)]
+        if mode == "smooth":
+            points = [(0, 0), (0.1, 0), (0.4, 55), (0.9, 0), (1, 0)]
         data["animations"] = [{
             "uuid": str(uuid4()), "name": "animation.fold.lift", "length": 1,
             "loop": "loop", "snapping": 20,
@@ -37,7 +39,7 @@ def model(mode):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mode", choices=["loop", "broken", "still", "static"], default="loop")
+    parser.add_argument("--mode", choices=["loop", "smooth", "broken", "still", "static"], default="loop")
     args = parser.parse_args()
     project, contacts = model(args.mode)
     args.output.mkdir(parents=True, exist_ok=False)
