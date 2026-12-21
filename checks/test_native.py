@@ -37,6 +37,12 @@ class Review(unittest.TestCase):
         if code == 2:
             self.assertEqual(output.exists(), existing)
             return result.stderr
+        if "--trim" in args:
+            record = json.loads((output / "repair.json").read_bytes())
+            self.assertEqual(record["ok"], code == 0)
+            self.assertEqual(record["model_sha256"], hashlib.sha256(src.read_bytes()).hexdigest())
+            self.assertEqual(json.loads(edge.read_bytes()), seams)
+            return record
         report = json.loads((output / "report.json").read_bytes())
         self.assertEqual(report["ok"], code == 0, report["errors"])
         self.assertTrue(report["roundtrip"], report["errors"])
@@ -45,12 +51,25 @@ class Review(unittest.TestCase):
         self.assertEqual(report["model_sha256"], hashlib.sha256(src.read_bytes()).hexdigest())
         for name, item in report["files"].items():
             self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), item["sha256"])
-            if name.endswith(".png"):
+            if name.endswith(".png") and "-locations-" not in name:
                 self.assertGreater(item["pixels"], 0)
         return report
 
 
 class InputTests(Review):
+    def test_repair_guards(self):
+        data, seams = model("smooth")
+        target = data["elements"][0]["uuid"]
+        args = ["--dynamics", "--locate", "--trim", target]
+        for options, reason in [
+            (["--locate"], "Use --dynamics"),
+            (args, "positive --limit"),
+            (args + ["--limit", "0.05", "--subject", "Strip"], "full model"),
+            (args + ["--limit", "0.05"], "Protected seam"),
+            (args[:-1] + [str(uuid4()), "--limit", "1"], "Unknown trim"),
+        ]:
+            self.assertIn(reason, self.run_cli(data, seams, *options, code=2))
+
     def test_dynamic_options(self):
         data, seams = model("smooth")
         for args, reason in [
@@ -145,7 +164,7 @@ class EditorTests(Review):
         return data, seams
 
     def test_crossing_between_keys(self):
-        result = self.run_cli(*self.gate(-4), "--subject", "Slider", "--dynamics", "--preview",
+        result = self.run_cli(*self.gate(-4), "--subject", "Slider", "--dynamics", "--locate", "--preview",
                               "--python", sys.executable, code=1)
         clip = result["animations"][0]
         self.assertIsNone(clip["velocity"])
@@ -160,6 +179,49 @@ class EditorTests(Review):
         self.assertAlmostEqual(pair["first"], .1)
         self.assertAlmostEqual(pair["peak"], 1)
         self.assertIn("new penetrations", result["errors"][0])
+        locations = clip["locations"]
+        self.assertAlmostEqual(locations["rows"][0]["before"]["gap"], -1)
+        self.assertTrue((self.root / "new" / locations["sheets"][0]).is_file())
+
+    def graze(self, limit, code):
+        data, seams = self.gate(-3.02)
+        block = data["elements"][-1]
+        track = next(iter(data["animations"][0]["animators"].values()))
+        track["keyframes"][1]["data_points"][0]["y"] = 0.07
+        record = self.run_cli(data, seams, "--dynamics", "--locate", "--trim", block["uuid"],
+                              "--limit", str(limit), code=code)
+        return data, seams, record
+
+    def test_limited_trim(self):
+        _, _, record = self.graze(0.01, 1)
+        self.assertIn("within limit", record["error"])
+        self.assertFalse((self.root / "new/candidate.bbmodel").exists())
+
+    def test_trim_and_full_recheck(self):
+        data, seams, record = self.graze(0.06, 0)
+        folder = self.root / "new"
+        before = json.loads((folder / record["before"]).read_bytes())
+        after = json.loads((folder / record["after"]).read_bytes())
+        self.assertFalse(before["ok"])
+        self.assertTrue(after["ok"])
+        self.assertEqual(after["dynamics"]["subject_cubes"], 4)
+        self.assertEqual(after["animations"][0]["collisions"]["new_pairs"], 0)
+        self.assertEqual(after["animations"][0]["collisions"]["comparison"]["worsened"], 0)
+        candidate = (folder / "candidate.bbmodel").read_bytes()
+        self.assertEqual(after["model_sha256"], hashlib.sha256(candidate).hexdigest())
+        seams["model_sha256"] = after["model_sha256"]
+        self.assertEqual(json.loads((folder / "seams.json").read_bytes()), seams)
+        data["elements"][-1]["to"][1] = record["plan"]["edited"]["to"][1]
+        self.assertAlmostEqual(data["elements"][-1]["to"][1], -2.07301, places=5)
+        self.assertEqual(json.loads(candidate), data)
+        locations = after["animations"][0]["locations"]
+        self.assertGreaterEqual(locations["rows"][0]["gap"], record["plan"]["clearance"])
+        with Image.open(folder / "after" / locations["sheets"][0]) as sheet:
+            rgb = sheet.convert("RGB")
+            left = rgb.crop((477, 65, 757, 213))
+            right = rgb.crop((776, 65, 1056, 213))
+            self.assertIn((255, 70, 91), {c for _, c in left.getcolors(50000)})
+            self.assertNotIn((255, 70, 91), {c for _, c in right.getcolors(50000)})
 
     def test_layer_growth(self):
         result = self.run_cli(*self.gate(-2.8), "--dynamics", "--max-growth", "0.1", code=1)

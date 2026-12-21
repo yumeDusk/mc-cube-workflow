@@ -110,7 +110,7 @@ export function sample(clip, times, contacts, dynamics = null, follow = null) {
         if (!(Math.abs(p.normals[0].dot(p.dirs[2])) > 1e-10)) throw new Error('Degenerate pose: ' + p.id);
     }
     const cross = new THREE.Vector3(), delta = new THREE.Vector3();
-    function depth(a, b) {
+    function depth(a, b, trace = null) {
         delta.subVectors(a.center, b.center);
         let minimum = Infinity;
         function test(axis) {
@@ -118,8 +118,19 @@ export function sample(clip, times, contacts, dynamics = null, follow = null) {
             for (let i = 0; i < 3; i++) {
                 overlap += Math.abs(a.half[i].dot(axis)) + Math.abs(b.half[i].dot(axis));
             }
+            if (trace) {
+                const sign = delta.dot(axis) > 0 ? -1 : 1;
+                if (overlap < minimum) trace.normal = axis.clone().multiplyScalar(sign).toArray();
+                for (let i = 0; i < 3; i++) {
+                    const projection = 2 * sign * a.half[i].dot(axis);
+                    if (Math.abs(projection) < 1e-12) continue;
+                    const side = i + (projection > 0 ? 3 : 0);
+                    const amount = (overlap + trace.margin) * trace.size[i] / Math.abs(projection);
+                    trace.cuts[side] = Math.min(trace.cuts[side], amount);
+                }
+            }
             minimum = Math.min(minimum, overlap);
-            return minimum > epsilon;
+            return trace !== null || minimum > epsilon;
         }
         for (let i = 0; i < 3; i++) if (!test(a.normals[i]) || !test(b.normals[i])) return 0;
         for (const x of a.dirs) for (const y of b.dirs) {
@@ -154,6 +165,31 @@ export function sample(clip, times, contacts, dynamics = null, follow = null) {
                 if (value > row.peak) Object.assign(row, {time, peak: value});
             }
         }
+    }
+    if (dynamics?.watch) {
+        const {watch, margin} = dynamics;
+        const index = new Map(parts.map(p => [p.id, p]));
+        const active = new Set(watch.flatMap(w => [index.get(w.a), index.get(w.b)]));
+        const rows = watch.map(() => ({gap: Infinity, cuts: Array(6).fill(0)}));
+        for (const t of times) {
+            pose(t);
+            for (const p of active) axes(p);
+            for (const [i, pair] of watch.entries()) {
+                const a = index.get(pair.a), b = index.get(pair.b), row = rows[i];
+                const trace = {margin, size: pair.size, cuts: Array(6).fill(Infinity)};
+                const gap = -depth(a, b, trace);
+                if (gap < row.gap) Object.assign(row, {gap, closest: t});
+                if (gap < margin) {
+                    for (let j = 0; j < 6; j++) row.cuts[j] = Math.max(row.cuts[j], trace.cuts[j]);
+                }
+                if (t === pair.time) {
+                    const corners = part => part.posed.map(v => v.toArray());
+                    row.snapshot = {a: corners(a), b: corners(b), normal: trace.normal, gap};
+                }
+            }
+        }
+        for (const row of rows) row.cuts = row.cuts.map(v => Number.isFinite(v) ? v : null);
+        return rows;
     }
     const frames = [];
     let worst = null;

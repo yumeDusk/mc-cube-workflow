@@ -2,14 +2,14 @@
 
 独立开发的非官方工具。NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-面向 MC 模组作者的本地 Codex 插件，版本 0.3.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
+面向 MC 模组作者的本地 Codex 插件，版本 0.4.0。可从单图设计确认开始，也可以直接检查已有模型；不自动生成完整角色或游戏资源包。
 
 原创部分 Copyright (c) 2026 yumeDusk，采用 [MIT 许可证](LICENSE)。第三方文件保留各自版权、许可及来源。
 
 - [设计确认](skills/mc-character-plan/SKILL.md)：提交三视稿、记录用户对具体版本的确认、关联拆图，重验快照。
 - [测量与校形](skills/mc-cube-guide/SKILL.md)：量单视图截面与色板、比较投影，在新目录中生成旋转方块试条，按需用 Blender 检查。
 - [模型体检](skills/mc-cube-audit/SKILL.md)：只读检查静态逐面 UV Bedrock 方块、声明的完整棱、内嵌 PNG 与限定范围修改。可直接检查已有工程。
-- [原生编辑器与动画验收](skills/mc-native-review/SKILL.md)：独立启动 Windows Blockbench，另存重开、读回 Bedrock 导出、检查运动共边、动态穿模与循环速度，输出四视图和多视角动画。
+- [原生编辑器与动画验收](skills/mc-native-review/SKILL.md)：独立启动 Windows Blockbench，另存重开、读回 Bedrock 导出、检查运动共边、动态穿模与循环速度，输出四视图和多视角动画。支持穿模剖面定位、单方块限量修复与全模型复测。
 
 [第三方许可与致谢](THIRD_PARTY_NOTICES.md) · [上游版本及摘要](third_party.json)
 
@@ -43,13 +43,25 @@ node skills/mc-native-review/scripts/review.mjs out/example/model.bbmodel --seam
 
 原生验收限定 [BBModel 5.0](https://blockbench.net/wiki/docs/bbmodel/) 的子集。打开的是经过字段筛选的副本；不支持通用模型、外部贴图、脚本或表达式。请阅读技能中的适用范围。报告只覆盖声明项目及实际采样时刻，不是 Minecraft 运行证明。
 
+## 从定位到复测
+
+在验收命令中加 `--dynamics --locate --fps 120`。检查 clip-N-locations-K.png 的角色位置和峰值剖面，以及 clip-N-contacts.json 的方块 UUID。角色上的轮廓仅作定位，剖面红色才是实体交叠。命中穿模时退出码仍为 1。
+
+仅当全部新增穿模共享一个可修改的 Cube 时，使用新目录尝试限量内收。下例中的 0.06 是每面可退让的**模型单位**示例，不是全局标准。已有共边清单时必须传入，涉及声明共边的方块不可自动修复。
+
+```text
+node skills/mc-native-review/scripts/review.mjs MODEL.bbmodel --blockbench "PATH/Blockbench.exe" --seams SEAMS.json --out NEW_DIR --animations --dynamics --fps 120 --locate --trim CUBE_UUID --limit 0.06
+```
+
+只生成副本，不修改输入。核对 repair.json 和 after/report.json 都为 ok=true，再查看 after 下的对照图。若出现裁切、悬空、贴图拉伸等视觉问题，请保留原件并人工调整。详见[适用范围和判读规则](skills/mc-native-review/SKILL.md)。
+
 ## 开发与打包
 
 完整测试需要 Python 依赖、Node.js 和上述环境变量；不设置该变量时跳过桌面集成项。源码仓库保留测试与审核清单，分发包仅含插件、说明和许可。命令均在仓库根目录运行。
 
 ```text
 python -IB -m unittest discover -s checks
-python -IB checks/preview.py --out mc-cube-workflow-0.3.0.zip
+python -IB checks/preview.py --out mc-cube-workflow-0.4.0.zip
 ```
 
 打包前按 checks/reviewed.json 检查 SHA-256、许可、致谢与上游快照。变更后逐项复核再更新对应摘要；请勿在 skills 和 LICENSES 内放入测试输出或缓存。打包器不覆盖已有文件，也不执行上传。需要独立复核上游时，在仓库之外准备 third_party.json 所列提交的三个 Git 裸库，分别命名 forge.git、blender.git、art.git，运行 `python -IB checks/upstream.py --refs DIRECTORY`。

@@ -5,6 +5,7 @@ import {basename, join, resolve} from 'node:path';
 import {parseArgs, promisify} from 'node:util';
 import {withEditor} from './editor.mjs';
 import {boundary, collisions, subtree} from './dynamics.mjs';
+import {candidate, clearance, locate, propose, validateTrim} from './repair.mjs';
 import {project, compare, contacts, schedule} from './model.mjs';
 import {openProject, saveProject, closeProject, exportBedrock, sample, capture} from './native.mjs';
 
@@ -16,7 +17,7 @@ async function input(path) {
     const info = await stat(path);
     if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error('Expected a file up to 32 MiB');
     const data = await readFile(path);
-    return {value: JSON.parse(data), hash: sha(data)};
+    return {value: JSON.parse(data), hash: sha(data), data};
 }
 
 function verifyChannel(keys, exported, name) {
@@ -82,14 +83,57 @@ async function main() {
         blockbench: string, out: string, seams: string, fps: string, animations: {type: 'boolean'},
         expect: {...string, multiple: true, default: []}, dynamics: {type: 'boolean'},
         subject: {...string, multiple: true, default: []}, 'max-growth': string,
-        preview: {type: 'boolean'}, python: string, ffmpeg: string, follow: string
+        preview: {type: 'boolean'}, python: string, ffmpeg: string, follow: string,
+        locate: {type: 'boolean'}, trim: string, limit: string
     }});
     if (positionals.length !== 1 || !args.blockbench || !args.out) {
-        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20] [--dynamics] [--subject BONE] [--max-growth N] [--preview --python EXE [--follow BONE] [--ffmpeg EXE]]');
+        throw new Error('review.mjs MODEL --blockbench EXE --out NEW_DIR [--seams JSON] [--animations] [--expect NAME] [--fps 20] [--dynamics [--locate [--trim UUID --limit N]]] [--subject BONE] [--max-growth N] [--preview --python EXE [--follow BONE] [--ffmpeg EXE]]');
     }
+    if (args.locate && !args.dynamics) throw new Error('Use --dynamics with --locate');
+    if (args.trim === undefined && args.limit !== undefined) throw new Error('Use --trim with --limit');
+    if (args.trim !== undefined && !args.locate) throw new Error('Use --locate with --trim');
+    args.limit = Number(args.limit);
+    const path = positionals[0];
+    if (args.trim === undefined) return review(path, args);
+    const out = resolve(args.out);
+    const result = await review(path, {...args, out: join(out, 'before')}, null, out);
+    const {report, source, model, manifest} = result;
+    const record = {ok: false, model_sha256: source.hash, before: 'before/report.json'};
+    try {
+        if (!report.animations?.length || report.animations.length !== model.animations.length ||
+            report.errors.some(e => !/: new penetrations: \d+$/.test(e)) ||
+            report.animations.some(a => !a.locations || a.locations.omitted)) {
+            throw new Error('Incomplete baseline or additional errors; inspect before/report.json');
+        }
+        const cube = model.elements.find(c => c.uuid === args.trim);
+        record.plan = propose(cube, report.animations.flatMap(a => a.locations.rows), args.limit);
+        const bytes = candidate(source.data, record.plan);
+        const file = join(out, 'candidate.bbmodel');
+        record.candidate_sha256 = sha(bytes);
+        await writeFile(file, bytes, {flag: 'wx'});
+        const seams = manifest ? join(out, 'seams.json') : undefined;
+        if (manifest) await writeFile(seams, JSON.stringify({...manifest.value,
+            model_sha256: record.candidate_sha256}, null, 2) + '\n', {flag: 'wx'});
+        const after = await review(file, {...args, out: join(out, 'after'), seams}, report);
+        record.after = 'after/report.json';
+        if (!after.report.ok || after.report.model_sha256 !== record.candidate_sha256) {
+            throw new Error('Candidate rejected; inspect after/report.json');
+        }
+        if ((await input(path)).hash !== source.hash || (manifest && (await input(args.seams)).hash !== manifest.hash)) {
+            throw new Error('Original input changed');
+        }
+        record.ok = true;
+    } catch (error) {
+        record.error = error.message;
+    }
+    await writeFile(join(out, 'repair.json'), JSON.stringify(record, null, 2) + '\n', {flag: 'wx'});
+    return {report: record, out};
+}
+
+async function review(path, args, prior = null, parent = null) {
     const fps = Number(args.fps ?? 20);
     if (!Number.isInteger(fps) || fps < 1 || fps > 120) throw new Error('Use 1 to 120 FPS');
-    const source = await input(positionals[0]);
+    const source = await input(path);
     const model = project(source.value);
     const maxGrowth = args['max-growth'] === undefined ? null : Number(args['max-growth']);
     if (maxGrowth !== null && (!args['max-growth'].trim() || !Number.isFinite(maxGrowth) || maxGrowth < 0)) {
@@ -111,6 +155,7 @@ async function main() {
     const ffmpeg = args.ffmpeg !== undefined ? await trusted(args.ffmpeg, 'ffmpeg.exe') : null;
     const manifest = args.seams ? await input(args.seams) : null;
     const edges = manifest ? contacts(manifest.value, model, source.hash) : null;
+    if (args.trim !== undefined) validateTrim(model, edges, args);
     const clips = model.animations.map(a => ({...a, times: schedule(a, fps), boundary: dynamics ? boundary(a) : null}));
     const workload = clips.reduce((n, a) => n + a.times.length, 0);
     if (args.preview) {
@@ -130,6 +175,7 @@ async function main() {
         throw new Error('Review budget exceeded; split clips or lower FPS');
     }
     const out = resolve(args.out);
+    if (parent) await mkdir(parent);
     await mkdir(out);
     const errors = [];
     const report = {ok: false, model_sha256: source.hash, seams_sha256: manifest?.hash ?? null,
@@ -210,6 +256,27 @@ async function main() {
                     const file = prefix + '-contacts.json';
                     await save(file, pairs);
                     pose.collisions = {file, ...summary};
+                    if (prior) {
+                        const bytes = await readFile(join(out, '..', 'before', file));
+                        if (sha(bytes) !== prior.files[file].sha256) throw new Error('Baseline contacts changed');
+                        const original = new Map(JSON.parse(bytes).map(p => [p.a + ':' + p.b, p]));
+                        const worsened = pairs.filter(p => {
+                            const old = original.get(p.a + ':' + p.b);
+                            return !old || p.rest > old.rest + scan.epsilon || p.peak > old.peak + scan.epsilon;
+                        });
+                        pose.collisions.comparison = {before: original.size, after: pairs.length,
+                            worsened: worsened.length, first: worsened[0] ?? null};
+                        if (worsened.length) errors.push(clip.name + ': new or deeper overlap vs original');
+                    }
+                    if (args.locate) {
+                        const issues = pairs.filter(p => p.new ||
+                            (maxGrowth !== null && p.growth > maxGrowth + summary.epsilon));
+                        pose.locations = await locate(run, save, clip, prefix, issues, model, args.trim,
+                            prior?.animations[index].locations.rows);
+                        if (prior && pose.locations.rows.some(p => p.gap < clearance)) {
+                            errors.push(clip.name + ': clearance below target');
+                        }
+                    }
                     if (summary.new_pairs) errors.push(clip.name + ': new penetrations: ' + summary.new_pairs);
                     if (maxGrowth !== null && summary.max_existing_growth > maxGrowth + summary.epsilon) {
                         errors.push(clip.name + ': overlap growth exceeds limit');
@@ -233,22 +300,24 @@ async function main() {
                     pictures[file] = time;
                     await png(file, views.angle, pose, time);
                 }
-                if (clip.preview) report.animations.at(-1).preview = await preview(prefix, clip, pose, rest.anchor);
+                if (clip.preview && !parent) report.animations.at(-1).preview = await preview(prefix, clip, pose, rest.anchor);
             }
             await run(closeProject);
         });
-        if ((await input(positionals[0])).hash !== source.hash) errors.push('Input changed during review');
+        if ((await input(path)).hash !== source.hash) errors.push('Input changed during review');
         if (manifest && (await input(args.seams)).hash !== manifest.hash) errors.push('Seams changed during review');
     } catch (error) {
         errors.push(error.message);
     }
     report.ok = errors.length === 0;
     await writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n', {flag: 'wx'});
-    console.log(JSON.stringify({ok: report.ok, out, errors}));
-    if (!report.ok) process.exitCode = 1;
+    return {report, source, model, manifest, out};
 }
 
-main().catch(error => {
+main().then(({report, out}) => {
+    console.log(JSON.stringify({ok: report.ok, out, errors: report.errors ?? (report.error ? [report.error] : [])}));
+    if (!report.ok) process.exitCode = 1;
+}).catch(error => {
     console.error(error.message);
     process.exitCode = 2;
 });
