@@ -31,13 +31,14 @@ export function exportBedrock() {
 }
 
 export function sample(clip, times, contacts, dynamics = null, follow = null, probes = null) {
-    if (clip) {
+    function select(id) {
         if (!Modes.animate) Modes.options.animate.select();
-        const active = Animation.all.find(a => a.uuid === clip);
+        const active = Animation.all.find(a => a.uuid === id);
         active.select();
         for (const a of Animation.all) a.playing = a === active;
         if (Animation.selected !== active) throw new Error('Animation selection failed');
     }
+    if (clip) select(clip);
     const parts = Cube.all.map(c => {
         const mesh = c.mesh;
         mesh.geometry.computeBoundingBox();
@@ -67,21 +68,29 @@ export function sample(clip, times, contacts, dynamics = null, follow = null, pr
             }
         }
     }
-    function velocity(h) {
-        const end = times.at(-1);
+    function velocity(h, join = null) {
+        const end = join?.exit ?? times.at(-1);
+        const start = join?.enter ?? 0;
         function snapshot(t) {
             pose(t);
             return parts.map(p => p.posed.map(v => v.clone()));
         }
-        const last = parts.map(p => p.posed.map(v => v.clone()));
-        const [a, b, c, d] = [h, 2*h, end-h, end-2*h].map(snapshot);
+        const [last, c, d] = [end, end-h, end-2*h].map(snapshot);
+        if (join) select(join.to);
+        const [first, a, b] = [start, start+h, start+2*h].map(snapshot);
+        let gap = 0, location = null;
         let worst = null, max_speed = 0, max_jump = 0, first_order_jump = 0;
         for (const [i, part] of parts.entries()) {
             for (let j = 0; j < 8; j++) {
-                const after = a[i][j].sub(part.start[j]).divideScalar(h);
+                const error = first[i][j].distanceTo(last[i][j]);
+                if (error > gap) {
+                    gap = error;
+                    location = {cube: part.id, corner: j};
+                }
+                const after = a[i][j].sub(first[i][j]).divideScalar(h);
                 const before = c[i][j].sub(last[i][j]).divideScalar(-h);
                 first_order_jump = Math.max(first_order_jump, after.distanceTo(before));
-                after.multiplyScalar(2).addScaledVector(b[i][j].sub(part.start[j]), -0.5/h);
+                after.multiplyScalar(2).addScaledVector(b[i][j].sub(first[i][j]), -0.5/h);
                 before.multiplyScalar(2).addScaledVector(d[i][j].sub(last[i][j]), 0.5/h);
                 const speed = Math.max(after.length(), before.length());
                 const jump = after.distanceTo(before);
@@ -95,8 +104,10 @@ export function sample(clip, times, contacts, dynamics = null, follow = null, pr
                 }
             }
         }
-        return {step: h, max_speed, first_order_jump, max_jump, worst, ok: worst.ratio <= 1};
+        return {step: h, gap, location, max_speed, first_order_jump, max_jump, worst,
+            ok: gap <= 0.0001 && worst.ratio <= 1};
     }
+    if (dynamics?.join) return velocity(dynamics.step, dynamics.join);
     const selected = new Set(dynamics?.subjects);
     const epsilon = 0.00001;
     const overlaps = new Map();
@@ -194,9 +205,36 @@ export function sample(clip, times, contacts, dynamics = null, follow = null, pr
     const frames = [];
     const relative = probes ? Group.all.find(g => g.name === probes.anchor).mesh : null;
     const tracks = probes ? Object.fromEntries(probes.ids.map(id => [id, []])) : null;
+    const motionStats = dynamics?.measure ? parts.map(p => ({
+        cube: p.id, speed: 0, delta: 0, speed_time: null, delta_time: null
+    })) : null;
+    let frame = 0, previousTime = 0;
+    function measure(t) {
+        const dt = t-previousTime;
+        if (frame && dt < 1e-6) throw new Error('Keys too close to velocity samples');
+        for (const [i, p] of parts.entries()) {
+            if (!frame) {
+                p.previous = p.posed.map(v => v.clone());
+                p.speed = p.posed.map(() => new THREE.Vector3());
+                continue;
+            }
+            const row = motionStats[i];
+            for (let j = 0; j < 8; j++) {
+                delta.subVectors(p.posed[j], p.previous[j]).divideScalar(dt);
+                const speed = delta.length(), change = delta.distanceTo(p.speed[j]);
+                if (speed > row.speed) Object.assign(row, {speed, speed_time: t});
+                if (frame > 1 && change > row.delta) Object.assign(row, {delta: change, delta_time: previousTime});
+                p.speed[j].copy(delta);
+                p.previous[j].copy(p.posed[j]);
+            }
+        }
+        previousTime = t;
+        frame++;
+    }
     let worst = null;
     for (const t of times) {
         pose(t);
+        if (motionStats) measure(t);
         if (relative) {
             const inverse = relative.matrixWorld.clone().invert();
             for (const id of probes.ids) {
@@ -237,13 +275,19 @@ export function sample(clip, times, contacts, dynamics = null, follow = null, pr
         anchor = {name: follow.name, inverse: mesh.matrixWorld.clone().invert().toArray(),
             center: box.getCenter(new THREE.Vector3()).toArray(), span: box.min.distanceTo(box.max)};
     }
-    return {frames, worst, anchor, tracks, velocity: dynamics?.step ? velocity(dynamics.step) : null,
+    return {frames, worst, anchor, tracks, motionStats, velocity: dynamics?.step ? velocity(dynamics.step) : null,
         scan: dynamics ? {epsilon, candidates, pairs: [...overlaps.values()]} : null,
         center: bounds.getCenter(new THREE.Vector3()).toArray(),
         span: bounds.min.distanceTo(bounds.max)};
 }
 
-export function capture(direction, center, span, time, anchor = null) {
+export function capture(direction, center, span, time, anchor = null, clip = null) {
+    if (clip && Animation.selected?.uuid !== clip) {
+        const active = Animation.all.find(a => a.uuid === clip);
+        active.select();
+        for (const a of Animation.all) a.playing = a === active;
+        if (Animation.selected !== active) throw new Error('Preview selection failed');
+    }
     if (time !== null) {
         Timeline.setTime(time);
         Animator.preview();

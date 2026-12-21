@@ -5,6 +5,7 @@ import {basename, join, resolve} from 'node:path';
 import {parseArgs, promisify} from 'node:util';
 import {withEditor} from './editor.mjs';
 import {boundary, collisions, subtree} from './dynamics.mjs';
+import {plan, persistent, envelope, tour} from './transitions.mjs';
 import {candidate, clearance, locate, propose, validateTrim} from './repair.mjs';
 import {project, compare, contacts, schedule} from './model.mjs';
 import {openProject, saveProject, closeProject, exportBedrock, sample, capture} from './native.mjs';
@@ -85,6 +86,7 @@ async function main() {
         subject: {...string, multiple: true, default: []}, 'max-growth': string,
         preview: {type: 'boolean'}, python: string, ffmpeg: string, follow: string,
         locate: {type: 'boolean'}, trim: string, limit: string,
+        blend: string, phase: string, 'peak-budget': string, chain: {...string, multiple: true, default: []},
         'relative-to': string, probe: {...string, multiple: true, default: []}
     }});
     if (positionals.length !== 1 || !args.blockbench || !args.out) {
@@ -95,6 +97,10 @@ async function main() {
     if (args.trim !== undefined && !args.locate) throw new Error('Use --locate with --trim');
     args.limit = Number(args.limit);
     const path = positionals[0];
+    if (args.blend !== undefined) return blend(path,args);
+    if (args.phase !== undefined || args['peak-budget'] !== undefined || args.chain.length) {
+        throw new Error('Use --blend for transition options');
+    }
     if (args.trim === undefined) return review(path, args);
     const out = resolve(args.out);
     const result = await review(path, {...args, out: join(out, 'before')}, null, out);
@@ -131,7 +137,42 @@ async function main() {
     return {report: record, out};
 }
 
-async function review(path, args, prior = null, parent = null) {
+async function blend(path,args) {
+    if (!args.seams || args.subject.length || args.trim !== undefined || (args.fps && args.fps !== '120')) {
+        throw new Error('Blend requires --seams and full review at 120 FPS without trim');
+    }
+    const source = await input(path), manifest = await input(args.seams);
+    const model = project(source.value);
+    contacts(manifest.value,model,source.hash);
+    const job = plan(model,Number(args.blend),Number(args.phase ?? 0),args.chain,Number(args['peak-budget'] ?? .01));
+    const candidate = {...source.value, animations: [...source.value.animations, ...job.additions]};
+    project(candidate);
+    const bytes = Buffer.from(JSON.stringify(candidate));
+    if (bytes.length > 32*1024*1024) throw new Error('Candidate exceeds 32 MiB');
+    const out = resolve(args.out), file = join(out,'transitions.bbmodel'), seams = join(out,'seams.json');
+    const summary = {ok:false, model_sha256:source.hash, seams_sha256:manifest.hash, candidate_sha256:sha(bytes),
+        phase:job.phase, routes:job.routes, chains:args.chain, peak_budget:job.budget, full_report:'full/report.json'};
+    await mkdir(out);
+    try {
+        await writeFile(file,bytes,{flag:'wx'});
+        const constraints = JSON.stringify({...manifest.value, model_sha256:summary.candidate_sha256});
+        await writeFile(seams,constraints,{flag:'wx'});
+        const {report} = await review(file,{...args, seams, out:join(out,'full'), fps:'120', dynamics:true},null,null,job);
+        summary.full_report_sha256 = sha(await readFile(join(out,summary.full_report)));
+        if ((await input(path)).hash !== source.hash || (await input(args.seams)).hash !== manifest.hash ||
+            report.model_sha256 !== summary.candidate_sha256 || report.seams_sha256 !== sha(constraints)) {
+            throw new Error('Transition input or candidate changed');
+        }
+        summary.ok = report.ok;
+        summary.errors = report.errors;
+    } catch (error) {
+        summary.errors = [error.message];
+    }
+    await writeFile(join(out,'transitions.json'),JSON.stringify(summary,null,2)+'\n',{flag:'wx'});
+    return {report:summary,out};
+}
+
+async function review(path, args, prior = null, parent = null, job = null) {
     const fps = Number(args.fps ?? 20);
     if (!Number.isInteger(fps) || fps < 1 || fps > 120) throw new Error('Use 1 to 120 FPS');
     const source = await input(path);
@@ -166,7 +207,8 @@ async function review(path, args, prior = null, parent = null) {
             !probes.ids.every(id => model.elements.some(c => c.uuid === id))) throw new Error('Invalid motion probes');
         subtree(model, probes.anchor);
     }
-    if (args.preview) {
+    const sequence = args.preview && job ? tour(clips,job.routes) : null;
+    if (args.preview && !job) {
         let total = 0;
         for (const clip of clips) {
             if (clip.length < 0.08) throw new Error('Preview needs at least 80 ms');
@@ -211,8 +253,8 @@ async function review(path, args, prior = null, parent = null) {
             if (!clips.some(a => a.name === name)) errors.push('Missing clip: ' + name);
         }
         await withEditor(args.blockbench, async run => {
-            async function png(name, direction, pose, time = null, anchor = null) {
-                const shot = await run(capture, direction, pose.center, pose.span, time, anchor);
+            async function png(name, direction, pose, time = null, anchor = null, animation = null) {
+                const shot = await run(capture, direction, pose.center, pose.span, time, anchor, animation);
                 await save(name, Buffer.from(shot.png, 'base64'));
                 report.files[name].pixels = shot.pixels;
             }
@@ -222,9 +264,11 @@ async function review(path, args, prior = null, parent = null) {
                 if (anchor) directions.push([-0.78, 0.06, 0.83]);
                 await mkdir(join(out, prefix));
                 for (const [i, time] of times.entries()) {
+                    const frame = clip.preview.frames?.[i];
                     for (const [j, direction] of directions.entries()) {
                         const locked = j === 2 ? anchor : null;
-                        await png(prefix + '/frame-' + i + '-' + j + '.png', direction, locked ?? pose, time, locked);
+                        await png(prefix + '/frame-' + i + '-' + j + '.png', direction, locked ?? pose,
+                            frame?.time ?? time, locked, frame?.uuid);
                     }
                 }
                 const command = ['-IB', join(import.meta.dirname, 'preview.py'), join(out, prefix, 'frame'),
@@ -252,12 +296,14 @@ async function review(path, args, prior = null, parent = null) {
             verifyExports(model, geo, anim);
             report.bedrock_readback = true;
             const {scan: baseline, ...rest} = await run(sample, null, [0], edges, dynamics, follow);
+            const measurements = new Map();
+            let common;
             report.rest = rest;
             verifyGap('rest', report.rest);
             for (const [key, view] of Object.entries(views)) await png(key + '.png', view, report.rest);
             for (const [index, clip] of clips.entries()) {
-                const {scan, tracks, ...pose} = await run(sample, clip.uuid, clip.times, edges,
-                    dynamics ? {subjects, step: clip.boundary?.step} : null, null, probes);
+                const {scan, tracks, motionStats, ...pose} = await run(sample, clip.uuid, clip.times, edges,
+                    dynamics ? {subjects, step: clip.boundary?.step, measure: !!job} : null, null, probes);
                 const prefix = 'clip-' + (index + 1);
                 if (tracks) {
                     const file = prefix + '-tracks.json';
@@ -269,6 +315,13 @@ async function review(path, args, prior = null, parent = null) {
                     const file = prefix + '-contacts.json';
                     await save(file, pairs);
                     pose.collisions = {file, ...summary};
+                    if (job) {
+                        pose.motion_file = prefix+'-motion.json';
+                        await save(pose.motion_file,motionStats);
+                        measurements.set(clip.name,{motion:motionStats,
+                            peaks:new Map(pairs.map(p => [p.a+':'+p.b,p.peak]))});
+                        common = persistent(job.links,pairs,clip.times.length,common);
+                    }
                     if (prior) {
                         const bytes = await readFile(join(out, '..', 'before', file));
                         if (sha(bytes) !== prior.files[file].sha256) throw new Error('Baseline contacts changed');
@@ -314,6 +367,29 @@ async function review(path, args, prior = null, parent = null) {
                     await png(file, views.angle, pose, time);
                 }
                 if (clip.preview && !parent) report.animations.at(-1).preview = await preview(prefix, clip, pose, rest.anchor);
+            }
+            if (job) {
+                const links = new Map([...common].map(([pair,parent]) => [parent,pair]));
+                report.chain_links = [...job.links.links].map(([parent,child]) => ({parent,child,pair:links.get(parent)}));
+                if (links.size !== job.links.links.size) errors.push('Missing persistent chain contact');
+                for (const route of job.routes) {
+                    for (const key of ['hard','entry','release']) {
+                        const joint = route[key];
+                        joint.world = await run(sample,joint.from,[],null,{join:joint,step:.002});
+                        joint.ok = joint.local_ok && joint.world.ok;
+                        if (key !== 'hard' && !joint.ok) errors.push(route.name+': discontinuous '+key);
+                    }
+                    route.envelope = envelope(measurements.get(route.source),measurements.get(route.target),
+                        measurements.get(route.name),job.budget);
+                    if (!route.envelope.ok) errors.push(route.name+': transition envelope exceeded');
+                }
+                report.transitions = job.routes;
+                if (sequence) {
+                    const span = Math.max(...report.animations.map(a =>
+                        a.span + 2*Math.hypot(...a.center.map((x,i) => x-rest.center[i]))));
+                    report.tour = await preview('tour',{preview:sequence, loop:'loop'},
+                        {center:rest.center,span},rest.anchor);
+                }
             }
             await run(closeProject);
         });

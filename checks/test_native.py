@@ -17,6 +17,17 @@ SCRIPT = Path(__file__).resolve().parents[1] / "skills/mc-native-review/scripts/
 EDITOR = os.environ.get("BLOCKBENCH_EXE")
 
 
+def second_loop(data, channel="z", offset=1):
+    other = copy.deepcopy(data["animations"][0])
+    other.update(uuid=str(uuid4()), name="animation.second")
+    for track in other["animators"].values():
+        for k in track["keyframes"]:
+            k["uuid"] = str(uuid4())
+            point = k["data_points"][0]
+            point[channel] = float(point[channel])*.9 + offset
+    data["animations"].append(other)
+
+
 class Review(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -37,8 +48,9 @@ class Review(unittest.TestCase):
         if code == 2:
             self.assertEqual(output.exists(), existing)
             return result.stderr
-        if "--trim" in args:
-            record = json.loads((output / "repair.json").read_bytes())
+        if "--trim" in args or "--blend" in args:
+            name = "transitions.json" if "--blend" in args else "repair.json"
+            record = json.loads((output / name).read_bytes())
             self.assertEqual(record["ok"], code == 0)
             self.assertEqual(record["model_sha256"], hashlib.sha256(src.read_bytes()).hexdigest())
             self.assertEqual(json.loads(edge.read_bytes()), seams)
@@ -57,6 +69,19 @@ class Review(unittest.TestCase):
 
 
 class InputTests(Review):
+    def test_transition_guards(self):
+        data, seams = model("smooth")
+        self.assertIn("2-5 loops", self.run_cli(data,seams,"--blend",".55",code=2))
+        second_loop(data)
+        for options, reason in [
+            (["--phase", ".99"], "Phase"), (["--fps","60"], "120 FPS"),
+            (["--subject","Strip"], "full review"), (["--chain","Hinge"], "empty chain"),
+            (["--peak-budget=-1"], "peak budget")
+        ]:
+            self.assertIn(reason,self.run_cli(data,seams,"--blend",".55",*options,code=2))
+        next(iter(data["animations"][1]["animators"].values()))["keyframes"][2]["data_points"][0]["z"] = -182
+        self.assertIn("unwrapped",self.run_cli(data,seams,"--blend",".55",code=2))
+
     def test_repair_guards(self):
         data, seams = model("smooth")
         target = data["elements"][0]["uuid"]
@@ -114,6 +139,44 @@ class InputTests(Review):
 
 @unittest.skipUnless(EDITOR, "Set BLOCKBENCH_EXE for isolated desktop integration")
 class EditorTests(Review):
+    def test_blend_tour(self):
+        data, seams = model("smooth")
+        second_loop(data)
+        result = self.run_cli(data,seams,"--blend",".55","--preview","--python",sys.executable)
+        folder = self.root/"new"
+        candidate = (folder/"transitions.bbmodel").read_bytes()
+        self.assertEqual(result["candidate_sha256"],hashlib.sha256(candidate).hexdigest())
+        saved = json.loads(candidate)
+        self.assertEqual(len(saved["animations"]),4)
+        saved["animations"] = saved["animations"][:2]
+        self.assertEqual(saved,data)
+        self.assertEqual(len(result["routes"]),2)
+        for route in result["routes"]:
+            self.assertFalse(route["hard"]["ok"])
+            self.assertGreater(route["hard"]["world"]["gap"],.01)
+            self.assertTrue(route["entry"]["ok"] and route["release"]["ok"] and route["envelope"]["ok"])
+        full = json.loads((folder/result["full_report"]).read_bytes())
+        self.assertTrue(full["bedrock_readback"] and full["roundtrip"])
+        self.assertEqual(len(full["tour"]["segments"]),4)
+        self.assertEqual(full["tour"]["duration"],2)
+        self.assertTrue((folder/"full/tour/frame.gif").is_file())
+
+    def test_collision_only_during_blend(self):
+        data, seams = self.gate(-4)
+        clip = data["animations"][0]
+        clip["loop"] = "loop"
+        track = next(iter(clip["animators"].values()))
+        track["keyframes"] = [dict(uuid=str(uuid4()),channel="position",time=t,
+            data_points=[dict(x=0,y=y,z=0)],interpolation="linear")
+            for t,y in [(0,0),(.1,0),(.5,.1),(.9,0),(1,0)]]
+        second_loop(data,"y",8)
+        result = self.run_cli(data,seams,"--blend",".55",code=1)
+        full = json.loads((self.root/"new"/result["full_report"]).read_bytes())
+        self.assertEqual([a["collisions"]["new_pairs"] for a in full["animations"]],[0,0,1,1])
+        for route in result["routes"]:
+            self.assertTrue(route["entry"]["ok"] and route["release"]["ok"])
+            self.assertFalse(route["envelope"]["ok"])
+
     def test_closed_but_reversing(self):
         data, seams = model("loop")
         result = self.run_cli(data, seams, "--dynamics", code=1)

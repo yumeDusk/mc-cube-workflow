@@ -1,10 +1,10 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "mc-cube-workflow",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": {"name": "yumeDusk"},
   "license": "MIT",
-  "description": "Cuboid and texture checks, native Blockbench animation QA, collision localization, bounded trims, joint multi-clip pose repair, chain contacts, and cross-model regression.",
+  "description": "Cuboid and texture checks, native Blockbench animation QA, collision localization, bounded trims, multi-clip pose repair, chain contacts, cross-model regression and baked transition checks.",
   "extensions": {
     "com.openai": {
       "requires_local_executor": true
