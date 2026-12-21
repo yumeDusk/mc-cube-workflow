@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import sys
 from pathlib import Path
@@ -34,6 +35,17 @@ def model(mode):
             }}
         }]
     return data, seams
+
+
+def second_loop(data, channel="z", offset=1):
+    other = copy.deepcopy(data["animations"][0])
+    other.update(uuid=str(uuid4()), name="animation.second")
+    for track in other["animators"].values():
+        for k in track["keyframes"]:
+            k["uuid"] = str(uuid4())
+            point = k["data_points"][0]
+            point[channel] = float(point[channel]) * .9 + offset
+    data["animations"].append(other)
 
 
 if __name__ == "__main__":

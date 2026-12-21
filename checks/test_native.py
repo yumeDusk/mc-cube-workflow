@@ -11,21 +11,10 @@ from uuid import uuid4
 
 from PIL import Image, ImageChops
 
-from sample import model
+from sample import model, second_loop
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/mc-native-review/scripts/review.mjs"
 EDITOR = os.environ.get("BLOCKBENCH_EXE")
-
-
-def second_loop(data, channel="z", offset=1):
-    other = copy.deepcopy(data["animations"][0])
-    other.update(uuid=str(uuid4()), name="animation.second")
-    for track in other["animators"].values():
-        for k in track["keyframes"]:
-            k["uuid"] = str(uuid4())
-            point = k["data_points"][0]
-            point[channel] = float(point[channel])*.9 + offset
-    data["animations"].append(other)
 
 
 class Review(unittest.TestCase):

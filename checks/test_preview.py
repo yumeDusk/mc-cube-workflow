@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preview import BASE, LOCK, ROOT_FILES, digest, inspect, preview
+from beta import bundle
 
 
 class PreviewTests(unittest.TestCase):
@@ -28,6 +29,21 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(preview(first, data), preview(self.dir / "second.zip", data))
         with self.assertRaises(FileExistsError):
             preview(first, data)
+
+    def test_beta_marketplace(self):
+        files = bundle()
+        entry, = json.loads(files[".agents/plugins/marketplace.json"])["plugins"]
+        root = "plugins/" + entry["name"] + "/"
+        self.assertEqual(entry["source"], {"source": "local", "path": "./" + root[:-1]})
+        compat = json.loads(files[root + ".codex-plugin/plugin.json"])
+        original = json.loads(files[root + "plugin.json"])
+        self.assertEqual(compat["name"], entry["name"])
+        self.assertEqual(compat["version"], original["version"])
+        self.assertEqual(compat["skills"], "./skills/")
+        self.assertEqual(sum(k.startswith(root + "skills/") and k.endswith("/SKILL.md")
+                             for k in files), 4)
+        for path, sha in self.lock.items():
+            self.assertEqual(digest(files[root + path]), sha, path)
 
     def test_extra_and_missing(self):
         leak = self.folder / "skills/reference.bbmodel"
